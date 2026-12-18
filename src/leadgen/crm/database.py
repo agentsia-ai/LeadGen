@@ -13,7 +13,10 @@ from pathlib import Path
 
 import aiosqlite
 
+from datetime import datetime
+
 from leadgen._time import now_utc
+from leadgen.crm.migrations import apply_add_column_migrations
 from leadgen.crm._shared import (
     LeadIdentityMixin,
     lead_from_row,
@@ -99,8 +102,24 @@ class LeadDatabase(LeadIdentityMixin):
                 )
             """)
             await db.commit()
+            await self._apply_migrations(db)
         await self._backfill_suppressions()
         logger.info(f"Database initialized: {self.db_path}")
+
+    async def _apply_migrations(self, db: aiosqlite.Connection) -> None:
+        async def existing_columns(table: str) -> set[str]:
+            async with db.execute(f"PRAGMA table_info({table})") as cur:
+                rows = await cur.fetchall()
+            return {row[1] for row in rows}
+
+        async def add_column(statement: str) -> None:
+            await db.execute(statement)
+
+        await apply_add_column_migrations(
+            existing_columns=existing_columns,
+            add_column=add_column,
+        )
+        await db.commit()
 
     async def add_suppression(
         self,
@@ -111,6 +130,7 @@ class LeadDatabase(LeadIdentityMixin):
         display_name: str | None = None,
         company_name: str | None = None,
         notes: str = "",
+        evidence: str = "",
     ) -> bool:
         """Insert a suppression record. Returns True if newly added."""
         async with aiosqlite.connect(self.db_path) as db:
@@ -118,8 +138,8 @@ class LeadDatabase(LeadIdentityMixin):
                 """
                 INSERT OR IGNORE INTO suppressions
                     (suppression_key, reason, source_lead_id, display_name,
-                     company_name, created_at, notes)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                     company_name, created_at, notes, evidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     suppression_key,
@@ -129,6 +149,7 @@ class LeadDatabase(LeadIdentityMixin):
                     company_name,
                     now_utc().isoformat(),
                     notes,
+                    evidence,
                 ),
             )
             await db.commit()
@@ -193,9 +214,12 @@ class LeadDatabase(LeadIdentityMixin):
 
     async def _backfill_suppressions(self) -> None:
         """Seed suppressions from existing terminal-status leads (idempotent)."""
-        from leadgen.crm.suppression import SUPPRESSION_TAGS
+        from leadgen.crm.suppression import (
+            STATUS_TO_SUPPRESSION_REASON,
+            SUPPRESSION_TAGS,
+        )
 
-        terminal_statuses = {"closed_lost", "unsubscribed"}
+        terminal_statuses = {s.value for s in STATUS_TO_SUPPRESSION_REASON}
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
                 "SELECT id, status, contact_json, company_json, tags_json, "
@@ -211,7 +235,12 @@ class LeadDatabase(LeadIdentityMixin):
             )
             if status not in terminal_statuses and not tag_reason:
                 continue
-            reason = status if status in terminal_statuses else tag_reason
+            if status in terminal_statuses:
+                reason = STATUS_TO_SUPPRESSION_REASON[LeadStatus(status)]
+            elif tag_reason == "replied-no":
+                reason = "declined"
+            else:
+                reason = "manual"
             contact = json.loads(contact_json)
             company = json.loads(company_json)
             key = self._name_company_key(contact, company)
@@ -316,14 +345,17 @@ class LeadDatabase(LeadIdentityMixin):
                         UPDATE leads SET
                             status=?, contact_json=?, company_json=?, score_json=?,
                             outreach_json=?, notes=?, tags_json=?, updated_at=?,
-                            score_total=?, company_name=?, contact_email=?
+                            score_total=?, company_name=?, contact_email=?,
+                            next_eligible_at=?, active_round=?
                         WHERE id=?
                     """, (*lead_update_values(target), existing_id))
                     await db.commit()
                     return False
                 else:
                     await db.execute("""
-                        INSERT INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        INSERT INTO leads VALUES (
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                        )
                     """, lead_insert_values(target))
                     await db.commit()
                     return True
@@ -524,6 +556,53 @@ class LeadDatabase(LeadIdentityMixin):
             ) as cur:
                 rows = await cur.fetchall()
                 return {row[0]: row[1] for row in rows}
+
+    async def list_reengagement_candidates(self, as_of: datetime) -> list[Lead]:
+        """Leads in no_response status eligible for ``start_next_round``."""
+        iso = as_of.isoformat()
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                """
+                SELECT * FROM leads
+                WHERE status = ?
+                  AND next_eligible_at IS NOT NULL
+                  AND next_eligible_at <= ?
+                ORDER BY next_eligible_at
+                """,
+                (LeadStatus.NO_RESPONSE.value, iso),
+            ) as cur:
+                rows = await cur.fetchall()
+        candidates = [self._row_to_lead(r) for r in rows]
+        eligible: list[Lead] = []
+        for lead in candidates:
+            suppressed, _ = await self.check_lead_suppressed(lead)
+            if not suppressed:
+                eligible.append(lead)
+        return eligible
+
+    async def list_round_complete(
+        self,
+        as_of: datetime,
+        quiet_days: int,
+        touches_per_round: int,
+    ) -> list[Lead]:
+        """Leads that exhausted a round with no reply and sufficient quiet time."""
+        contacted = await self.list(status=LeadStatus.CONTACTED, limit=10_000)
+        following = await self.list(status=LeadStatus.FOLLOWING_UP, limit=10_000)
+        complete: list[Lead] = []
+        for lead in contacted + following:
+            if not lead.is_round_complete(
+                touches_per_round=touches_per_round,
+                as_of=as_of,
+                quiet_days=quiet_days,
+                check_quiet=True,
+            ):
+                continue
+            suppressed, _ = await self.check_lead_suppressed(lead)
+            if suppressed:
+                continue
+            complete.append(lead)
+        return complete
 
     def _row_to_lead(self, row) -> Lead:
         """Convert a positional ``SELECT *`` row tuple back to a Lead model."""
