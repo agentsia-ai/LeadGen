@@ -21,6 +21,7 @@ import aiosmtplib
 from leadgen.config.loader import APIKeys, LeadGenConfig, outbound_from_email, outbound_from_name
 from leadgen._time import now_utc
 from leadgen.crm.database import LeadDatabase
+from leadgen.crm.touch_log import build_touch_row, today_start_utc
 from leadgen.models import INERT_STATUSES, Lead, LeadStatus, OutreachRecord
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,12 @@ class EmailSender:
         if lead.status in INERT_STATUSES:
             logger.info(f"Lead {lead.display_name} is {lead.status.value} — skipping send")
             return False
+        blockers = lead.outreach_automation_blockers()
+        if blockers:
+            logger.info(
+                f"Lead {lead.display_name} blocked from send: {'; '.join(blockers)}"
+            )
+            return False
         if not lead.contact.email:
             logger.warning(f"No email address for {lead.display_name} — skipping")
             return False
@@ -123,7 +130,8 @@ class EmailSender:
         )
 
         if success:
-            record.sent_at = now_utc()
+            sent_at = now_utc()
+            record.sent_at = sent_at
             lead.status = (
                 LeadStatus.CONTACTED
                 if record.sequence_step == 0
@@ -132,6 +140,21 @@ class EmailSender:
             lead.touch()
             await self.db.upsert(lead)
             self._sent_today += 1
+            if not self.dry_run:
+                day_start = today_start_utc(sent_at)
+                touch_overall = await self.db.count_touches_for_lead(lead.id) + 1
+                send_index_today = (
+                    await self.db.count_touches_sent_on_day(day_start) + 1
+                )
+                touch_row = build_touch_row(
+                    config=self.config,
+                    lead_id=lead.id,
+                    record=record,
+                    sent_at=sent_at,
+                    touch_overall=touch_overall,
+                    send_index_today=send_index_today,
+                )
+                await self.db.insert_touch(touch_row)
             logger.info(
                 f"{'[DRY RUN] ' if self.dry_run else ''}Sent to {lead.display_name} "
                 f"<{lead.contact.email}> — '{record.subject}'"

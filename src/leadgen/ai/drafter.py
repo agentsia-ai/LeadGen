@@ -21,6 +21,7 @@ from pathlib import Path
 
 import anthropic
 
+from leadgen.ai.prompt_util import prompt_version_hash
 from leadgen.config.loader import APIKeys, LeadGenConfig
 from leadgen.models import Lead, OutreachRecord
 from leadgen.text import (
@@ -237,6 +238,8 @@ Keep it very short. Add a new angle or value point. Don't be pushy."""
             round=lead.active_round,
             touch_in_round=1,
             sequence_step=0,
+            model=self.model,
+            prompt_version=prompt_version_hash(self._initial_prompt),
         )
 
         logger.info(f"Drafted initial email for {lead.display_name} — '{record.subject}'")
@@ -269,6 +272,8 @@ Keep it very short. Add a new angle or value point. Don't be pushy."""
             round=lead.active_round,
             touch_in_round=touch_in_round,
             sequence_step=touch_in_round - 1,
+            model=self.model,
+            prompt_version=prompt_version_hash(self._followup_prompt),
         )
 
         logger.info(f"Drafted follow-up #{step} for {lead.display_name}")
