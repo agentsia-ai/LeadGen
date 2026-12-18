@@ -171,7 +171,7 @@ Write the initial cold outreach email now."""
             if last else "No previous email context available."
         )
 
-        follow_up_labels = {1: "first", 2: "second", 3: "third (final)"}
+        follow_up_labels = {1: "first", 2: "second", 3: "third"}
         label = follow_up_labels.get(step, f"follow-up #{step}")
 
         return f"""Write the {label} follow-up email to {lead.display_name} at {self._display_company_name(lead)}.
@@ -239,9 +239,10 @@ Keep it very short. Add a new angle or value point. Don't be pushy."""
     async def draft_followup(self, lead: Lead) -> OutreachRecord:
         """Draft the next follow-up email in the sequence."""
         step = lead.next_follow_up_step
-        if step >= self.config.outreach.max_follow_ups:
+        limit = self.config.outreach.touches_per_round
+        if step >= limit:
             raise ValueError(
-                f"Lead {lead.display_name} has reached max follow-ups ({self.config.outreach.max_follow_ups})"
+                f"Lead {lead.display_name} has reached touches per round ({limit})"
             )
 
         prompt = self._build_followup_prompt(lead, step)
