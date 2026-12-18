@@ -55,17 +55,44 @@ SUPPRESSION_TAGS = frozenset({
 def classify_suppression_reason(stored_reason: str) -> dict[str, str]:
     """Map a stored reason to a canonical label for reporting.
 
-    Returns ``{"kind": "canonical"|"legacy", "canonical": ..., "stored": ...}``.
-    If *stored_reason* is already canonical, ``canonical`` equals ``stored``.
-    Unmapped values return ``kind: legacy`` and ``canonical: legacy``.
+    Returns ``{"kind": "canonical"|"legacy", "canonical": ..., "stored": ...,
+    "note": ...}``. If *stored_reason* is already canonical, ``canonical``
+    equals ``stored``. Values like ``icp_mismatch: off-vertical note`` map to
+    the canonical prefix with the remainder in ``note``. Unmapped values return
+    ``kind: legacy`` and ``canonical: legacy``.
     """
     stored = (stored_reason or "").strip()
     if stored in SUPPRESSION_REASONS:
-        return {"kind": "canonical", "canonical": stored, "stored": stored}
+        return {
+            "kind": "canonical",
+            "canonical": stored,
+            "stored": stored,
+            "note": "",
+        }
+    for canonical in SUPPRESSION_REASONS:
+        prefix = f"{canonical}:"
+        if stored.startswith(prefix):
+            note = stored[len(prefix) :].strip()
+            return {
+                "kind": "canonical",
+                "canonical": canonical,
+                "stored": stored,
+                "note": note,
+            }
     mapped = LEGACY_SUPPRESSION_REASON_MAP.get(stored.lower())
     if mapped:
-        return {"kind": "canonical", "canonical": mapped, "stored": stored}
-    return {"kind": "legacy", "canonical": "legacy", "stored": stored}
+        return {
+            "kind": "canonical",
+            "canonical": mapped,
+            "stored": stored,
+            "note": "",
+        }
+    return {
+        "kind": "legacy",
+        "canonical": "legacy",
+        "stored": stored,
+        "note": "",
+    }
 
 
 def lead_triggers_suppression(lead: Lead) -> str | None:

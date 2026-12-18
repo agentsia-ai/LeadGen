@@ -3,28 +3,51 @@ LeadGen Email Outreach Sender
 Sends approved outreach emails via SMTP or SendGrid.
 
 Features:
-- Daily send limit enforcement (avoid spam flags)
+- Daily send limit enforcement (from touch log, timezone-aware)
+- Email threading (Message-ID, In-Reply-To, References)
 - Bounce and unsubscribe handling
-- Dry-run mode for testing without sending
-- TODO: Per-domain cooling (don't hammer the same company)
+- Dry-run mode (side-effect free after full preflight)
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Optional
+from email.utils import make_msgid
+from typing import Literal, Optional
 
 import aiosmtplib
 
 from leadgen.config.loader import APIKeys, LeadGenConfig, outbound_from_email, outbound_from_name
 from leadgen._time import now_utc
 from leadgen.crm.database import LeadDatabase
-from leadgen.crm.touch_log import build_touch_row, today_start_utc
+from leadgen.crm.touch_log import build_touch_row, today_start_for_config
 from leadgen.models import INERT_STATUSES, Lead, LeadStatus, OutreachRecord
+from leadgen.outreach.org_limits import (
+    check_org_outreach_allowed,
+    opening_new_round_on_send,
+)
+from leadgen.outreach.subject import enforce_followup_subject
 
 logger = logging.getLogger(__name__)
+
+SendOutcome = Literal["sent", "would_send", "blocked", "skipped", "failed"]
+
+
+@dataclass
+class SendResult:
+    outcome: SendOutcome
+    reason: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome in ("sent", "would_send")
+
+
+class DailyLimitReached(Exception):
+    """Raised when the configured daily send limit has been hit."""
 
 
 def plain_text_body_to_html(body: str) -> str:
@@ -36,9 +59,9 @@ def plain_text_body_to_html(body: str) -> str:
     return f"<html><body>{''.join(html_paras)}</body></html>"
 
 
-class DailyLimitReached(Exception):
-    """Raised when the configured daily send limit has been hit."""
-    pass
+def make_outbound_message_id(from_addr: str) -> str:
+    domain = from_addr.split("@")[-1].strip().lower() or "localhost"
+    return make_msgid(domain=domain)
 
 
 class EmailSender:
@@ -46,10 +69,10 @@ class EmailSender:
     Sends approved outreach emails and updates lead status.
 
     Supports two backends:
-      - SMTP (default) — use Gmail, Outlook, or any SMTP server
-      - SendGrid — for higher volume with open/click tracking
+      - SMTP (default) — Gmail, Outlook, or any SMTP server
+      - SendGrid — higher volume; open/click tracking disabled (no link rewriting)
 
-    Always call `check_daily_limit()` before sending batches.
+    Always call `sync_sent_today()` before sending batches.
     """
 
     def __init__(
@@ -63,9 +86,8 @@ class EmailSender:
         self.keys = keys
         self.db = db
         self.dry_run = dry_run
-        self._sent_today: int = 0  # in-memory counter, synced from DB on init
+        self._sent_today: int = 0
 
-        # Determine backend
         self.use_sendgrid = bool(keys.sendgrid)
         self.use_smtp = bool(keys.smtp_username and keys.smtp_host)
 
@@ -74,96 +96,149 @@ class EmailSender:
                 "No email backend configured. Set SMTP_* or SENDGRID_API_KEY in .env"
             )
 
-    # ── Public Interface ──────────────────────────────────────────────────────
-
-    async def send_approved_outreach(self, lead: Lead) -> bool:
-        """
-        Send the next approved, unsent outreach message for a lead.
-
-        Returns True if sent successfully, False otherwise.
-        Raises DailyLimitReached if the daily limit has been hit.
-        """
+    async def send_approved_outreach(self, lead: Lead) -> SendResult:
         record = self._next_pending_record(lead)
         if not record:
             logger.info(f"No pending approved outreach for {lead.display_name}")
-            return False
+            return SendResult("skipped", "no pending approved outreach")
         return await self.send_approved_record(lead, record)
 
-    async def send_approved_record(self, lead: Lead, record: OutreachRecord) -> bool:
-        """
-        Send one specific approved, unsent outreach record to the lead's email.
+    async def send_approved_record(
+        self, lead: Lead, record: OutreachRecord
+    ) -> SendResult:
+        preflight = await self._preflight_send(lead, record)
+        if preflight is not None:
+            return preflight
 
-        Returns True if sent successfully, False otherwise.
-        Raises DailyLimitReached if the daily limit has been hit.
-        """
-        if not any(r.id == record.id for r in lead.outreach_history):
-            logger.warning(
-                f"Outreach record {record.id} not on lead {lead.display_name}"
-            )
-            return False
-        if not record.approved_at:
-            logger.info(f"Outreach {record.id} not approved — refusing send")
-            return False
-        if record.sent_at:
-            logger.info(f"Outreach {record.id} already sent — refusing duplicate")
-            return False
-        if lead.status in INERT_STATUSES:
-            logger.info(f"Lead {lead.display_name} is {lead.status.value} — skipping send")
-            return False
-        blockers = lead.outreach_automation_blockers()
-        if blockers:
+        subject, thread = await self._resolve_subject_and_thread(lead, record)
+        from_addr = outbound_from_email(self.config, self.keys)
+        message_id = make_outbound_message_id(from_addr)
+
+        if self.dry_run:
             logger.info(
-                f"Lead {lead.display_name} blocked from send: {'; '.join(blockers)}"
+                f"[DRY RUN] Would send to {lead.display_name} <{lead.contact.email}> "
+                f"— '{subject}'"
             )
-            return False
-        if not lead.contact.email:
-            logger.warning(f"No email address for {lead.display_name} — skipping")
-            return False
-
-        await self._check_daily_limit()
+            self._sent_today += 1
+            return SendResult("would_send")
 
         success = await self._send(
             to_email=lead.contact.email,
             to_name=lead.display_name,
-            subject=record.subject or "(no subject)",
+            subject=subject,
             body=record.body,
+            message_id=message_id,
+            in_reply_to=thread.get("in_reply_to"),
+            references=thread.get("references"),
         )
 
-        if success:
-            sent_at = now_utc()
-            record.sent_at = sent_at
-            lead.status = (
-                LeadStatus.CONTACTED
-                if record.sequence_step == 0
-                else LeadStatus.FOLLOWING_UP
-            )
-            lead.touch()
-            await self.db.upsert(lead)
-            self._sent_today += 1
-            if not self.dry_run:
-                day_start = today_start_utc(sent_at)
-                touch_overall = await self.db.count_touches_for_lead(lead.id) + 1
-                send_index_today = (
-                    await self.db.count_touches_sent_on_day(day_start) + 1
-                )
-                touch_row = build_touch_row(
-                    config=self.config,
-                    lead_id=lead.id,
-                    record=record,
-                    sent_at=sent_at,
-                    touch_overall=touch_overall,
-                    send_index_today=send_index_today,
-                )
-                await self.db.insert_touch(touch_row)
-            logger.info(
-                f"{'[DRY RUN] ' if self.dry_run else ''}Sent to {lead.display_name} "
-                f"<{lead.contact.email}> — '{record.subject}'"
-            )
+        if not success:
+            return SendResult("failed", "transport send failed")
 
-        return success
+        sent_at = now_utc()
+        record.sent_at = sent_at
+        record.subject = subject
+        lead.status = (
+            LeadStatus.CONTACTED
+            if record.sequence_step == 0
+            else LeadStatus.FOLLOWING_UP
+        )
+        lead.touch()
+        await self.db.upsert(lead)
+        self._sent_today += 1
+
+        day_start = today_start_for_config(self.config, sent_at)
+        touch_overall = await self.db.count_touches_for_lead(lead.id) + 1
+        send_index_today = await self.db.count_touches_sent_on_day(day_start) + 1
+        touch_row = build_touch_row(
+            config=self.config,
+            lead_id=lead.id,
+            record=record,
+            sent_at=sent_at,
+            touch_overall=touch_overall,
+            send_index_today=send_index_today,
+            message_id=message_id,
+            in_reply_to=thread.get("in_reply_to"),
+        )
+        await self.db.insert_touch(touch_row)
+        logger.info(
+            f"Sent to {lead.display_name} <{lead.contact.email}> — '{subject}'"
+        )
+        return SendResult("sent")
+
+    async def _preflight_send(
+        self, lead: Lead, record: OutreachRecord
+    ) -> SendResult | None:
+        if not any(r.id == record.id for r in lead.outreach_history):
+            return SendResult("skipped", "outreach record not on lead")
+        if not record.approved_at:
+            return SendResult("blocked", "outreach not approved")
+        if record.sent_at:
+            return SendResult("skipped", "outreach already sent")
+        if lead.status in INERT_STATUSES:
+            return SendResult(
+                "blocked",
+                f"lead is {lead.status.value} — inert",
+            )
+        blockers = lead.outreach_automation_blockers()
+        if blockers:
+            return SendResult("blocked", "; ".join(blockers))
+        if not lead.contact.email:
+            return SendResult("skipped", "no email address")
+
+        opening = opening_new_round_on_send(lead, record)
+        allowed, org_reason = await check_org_outreach_allowed(
+            self.db, self.config, lead, opening_new_round=opening
+        )
+        if not allowed:
+            return SendResult("blocked", org_reason)
+
+        try:
+            await self._check_daily_limit()
+        except DailyLimitReached as exc:
+            return SendResult("blocked", str(exc))
+
+        if not self.dry_run and not self.use_sendgrid and not self.use_smtp:
+            return SendResult("failed", "no email backend configured")
+
+        return None
+
+    async def _resolve_subject_and_thread(
+        self, lead: Lead, record: OutreachRecord
+    ) -> tuple[str, dict[str, str | None]]:
+        thread: dict[str, str | None] = {
+            "in_reply_to": None,
+            "references": None,
+        }
+        subject = record.subject or "(no subject)"
+
+        if record.sequence_step == 0:
+            return subject, thread
+
+        anchor = await self.db.get_first_touch_in_round(lead.id, record.round)
+        first_subject = None
+        anchor_mid = None
+        if anchor:
+            first_subject = anchor.get("subject")
+            anchor_mid = anchor.get("message_id")
+        if not first_subject:
+            for hist in lead.outreach_history:
+                if (
+                    hist.round == record.round
+                    and hist.touch_in_round == 1
+                    and hist.sent_at
+                ):
+                    first_subject = hist.subject
+                    break
+
+        if first_subject:
+            subject = enforce_followup_subject(subject, first_subject)
+        if anchor_mid:
+            thread["in_reply_to"] = anchor_mid
+            thread["references"] = anchor_mid
+        return subject, thread
 
     def remaining_sends_today(self) -> int:
-        """How many sends are left before today's daily_email_limit."""
         return max(0, self.config.outreach.daily_email_limit - self._sent_today)
 
     async def send_test_draft(
@@ -174,13 +249,12 @@ class EmailSender:
         test_recipient: str,
         to_name: str = "Test Recipient",
     ) -> bool:
-        """Send a draft to an arbitrary address for operator preview.
-
-        Does not update lead records, daily send counters, or outreach
-        sent_at/approved_at. Uses the same SMTP/SendGrid + HTML rendering
-        path as production sends.
-        """
         test_subject = f"[TEST] {subject or '(no subject)'}"
+        if self.dry_run:
+            logger.info(
+                f"[DRY RUN] Would send test to {to_name} <{test_recipient}>: {test_subject}"
+            )
+            return True
         return await self._send(
             to_email=test_recipient,
             to_name=to_name,
@@ -189,33 +263,60 @@ class EmailSender:
         )
 
     async def send_batch(self, leads: list[Lead]) -> dict:
-        """
-        Send approved outreach for a list of leads.
-        Stops cleanly if the daily limit is hit mid-batch.
-
-        Returns a summary dict with sent/skipped/failed counts.
-        """
         await self.sync_sent_today()
 
-        sent, skipped, failed = 0, 0, 0
+        sent = 0
+        would_send = 0
+        blocked = 0
+        skipped = 0
+        failed = 0
+        blocked_details: list[dict] = []
 
         for lead in leads:
             try:
                 result = await self.send_approved_outreach(lead)
-                if result:
+                if result.outcome == "sent":
                     sent += 1
-                else:
+                elif result.outcome == "would_send":
+                    would_send += 1
+                elif result.outcome == "blocked":
+                    blocked += 1
+                    blocked_details.append(
+                        {
+                            "lead_id": lead.id,
+                            "name": lead.display_name,
+                            "reason": result.reason,
+                        }
+                    )
+                elif result.outcome == "skipped":
                     skipped += 1
+                elif result.outcome == "failed":
+                    failed += 1
+                if result.outcome == "blocked" and not self.dry_run:
+                    continue
             except DailyLimitReached:
-                logger.info(f"Daily limit reached after {sent} sends. Stopping batch.")
-                skipped += len(leads) - sent - skipped - failed
+                logger.info("Daily limit reached mid-batch.")
+                skipped += len(leads) - sent - would_send - blocked - skipped - failed
                 break
             except Exception as e:
                 logger.error(f"Failed to send to {lead.display_name}: {e}")
                 failed += 1
 
-        summary = {"sent": sent, "skipped": skipped, "failed": failed}
-        logger.info(f"Batch send complete: {summary}")
+        summary = {
+            "sent": sent,
+            "would_send": would_send,
+            "blocked": blocked,
+            "blocked_details": blocked_details,
+            "skipped": skipped,
+            "failed": failed,
+        }
+        if self.dry_run:
+            logger.info(
+                f"Dry-run batch: would send {would_send}, blocked {blocked}, "
+                f"skipped {skipped}"
+            )
+        else:
+            logger.info(f"Batch send complete: sent={sent} skipped={skipped} failed={failed}")
         return summary
 
     async def handle_bounce(
@@ -225,13 +326,6 @@ class EmailSender:
         *,
         bounce_code: str | None = None,
     ) -> None:
-        """Mark a lead as bounced when we receive a bounce notification.
-
-        Always records suppression reason ``bounce_hard``. The engine does not
-        inspect SMTP/DSN payloads to distinguish hard vs soft bounces — pass
-        *bounce_code* when the caller has parsed one (stored as suppression
-        evidence).
-        """
         from leadgen.crm.suppression import sync_suppression_from_lead
 
         lead.status = LeadStatus.BOUNCED
@@ -247,7 +341,6 @@ class EmailSender:
         logger.info(f"Marked {lead.display_name} as BOUNCED")
 
     async def handle_unsubscribe(self, lead: Lead) -> None:
-        """Mark a lead as unsubscribed."""
         from leadgen.crm.suppression import sync_suppression_from_lead
 
         lead.status = LeadStatus.UNSUBSCRIBED
@@ -256,27 +349,39 @@ class EmailSender:
         await self.db.upsert(lead)
         logger.info(f"Marked {lead.display_name} as UNSUBSCRIBED")
 
-    # ── Backend Dispatch ──────────────────────────────────────────────────────
-
     async def _send(
         self,
         to_email: str,
         to_name: str,
         subject: str,
         body: str,
+        *,
+        message_id: str | None = None,
+        in_reply_to: str | None = None,
+        references: str | None = None,
     ) -> bool:
-        """Route to the appropriate sending backend."""
-        if self.dry_run:
-            logger.info(f"[DRY RUN] Would send to {to_name} <{to_email}>: {subject}")
-            return True
-
         if self.use_sendgrid:
-            return await self._send_sendgrid(to_email, to_name, subject, body)
-        elif self.use_smtp:
-            return await self._send_smtp(to_email, to_name, subject, body)
-        else:
-            logger.error("No email backend configured — cannot send")
-            return False
+            return await self._send_sendgrid(
+                to_email,
+                to_name,
+                subject,
+                body,
+                message_id=message_id,
+                in_reply_to=in_reply_to,
+                references=references,
+            )
+        if self.use_smtp:
+            return await self._send_smtp(
+                to_email,
+                to_name,
+                subject,
+                body,
+                message_id=message_id,
+                in_reply_to=in_reply_to,
+                references=references,
+            )
+        logger.error("No email backend configured — cannot send")
+        return False
 
     async def _send_smtp(
         self,
@@ -284,8 +389,11 @@ class EmailSender:
         to_name: str,
         subject: str,
         body: str,
+        *,
+        message_id: str | None = None,
+        in_reply_to: str | None = None,
+        references: str | None = None,
     ) -> bool:
-        """Send via SMTP (Gmail, Outlook, custom domain, etc.)"""
         keys = self.keys
         cfg = self.config
         from_addr = outbound_from_email(cfg, keys)
@@ -296,11 +404,14 @@ class EmailSender:
         msg["From"] = f"{from_name} <{from_addr}>" if from_name else from_addr
         msg["To"] = f"{to_name} <{to_email}>"
         msg["Reply-To"] = from_addr
+        if message_id:
+            msg["Message-ID"] = message_id
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+        if references:
+            msg["References"] = references
 
-        # Plain text version
         msg.attach(MIMEText(body, "plain"))
-
-        # HTML version — one <p> per blank-line paragraph break
         msg.attach(MIMEText(plain_text_body_to_html(body), "html"))
 
         try:
@@ -328,13 +439,25 @@ class EmailSender:
         to_name: str,
         subject: str,
         body: str,
+        *,
+        message_id: str | None = None,
+        in_reply_to: str | None = None,
+        references: str | None = None,
     ) -> bool:
-        """Send via SendGrid API. Runs sync client in thread pool to avoid blocking."""
         import asyncio
 
         def _do_send() -> bool:
             import sendgrid
-            from sendgrid.helpers.mail import Mail, Content, To, ReplyTo
+            from sendgrid.helpers.mail import (
+                ClickTracking,
+                Content,
+                Header,
+                Mail,
+                OpenTracking,
+                ReplyTo,
+                To,
+                TrackingSettings,
+            )
 
             sg = sendgrid.SendGridAPIClient(api_key=self.keys.sendgrid)
             from_addr = outbound_from_email(self.config, self.keys)
@@ -347,6 +470,16 @@ class EmailSender:
             message.reply_to = ReplyTo(from_addr, from_name)
             message.add_content(Content("text/plain", body))
             message.add_content(Content("text/html", plain_text_body_to_html(body)))
+            message.tracking_settings = TrackingSettings(
+                click_tracking=ClickTracking(enable=False, enable_text=False),
+                open_tracking=OpenTracking(enable=False),
+            )
+            if message_id:
+                message.add_header(Header("Message-ID", message_id))
+            if in_reply_to:
+                message.add_header(Header("In-Reply-To", in_reply_to))
+            if references:
+                message.add_header(Header("References", references))
 
             response = sg.client.mail.send.post(request_body=message.get())
 
@@ -361,17 +494,13 @@ class EmailSender:
             logger.error(f"SendGrid send failed for {to_email}: {e}")
             return False
 
-    # ── Helpers ──────────────────────────────────────────────────────────────
-
     def _next_pending_record(self, lead: Lead) -> Optional[OutreachRecord]:
-        """Find the next approved but unsent outreach record."""
         for record in lead.outreach_history:
             if record.approved_at and not record.sent_at:
                 return record
         return None
 
     async def _check_daily_limit(self) -> None:
-        """Raise DailyLimitReached if we've hit today's send cap."""
         limit = self.config.outreach.daily_email_limit
         if self._sent_today >= limit:
             raise DailyLimitReached(
@@ -380,23 +509,8 @@ class EmailSender:
             )
 
     async def sync_sent_today(self) -> int:
-        """
-        Sync the in-memory sent counter from the database.
-        Call this on startup to account for sends in previous sessions today.
-        """
-        from leadgen.models import LeadStatus
-        today_start = now_utc().replace(hour=0, minute=0, second=0, microsecond=0)
-
-        # Count leads moved to CONTACTED or FOLLOWING_UP today
-        contacted = await self.db.list(status=LeadStatus.CONTACTED, limit=1000)
-        following = await self.db.list(status=LeadStatus.FOLLOWING_UP, limit=1000)
-
-        sent_today = 0
-        for lead in contacted + following:
-            for record in lead.outreach_history:
-                if record.sent_at and record.sent_at >= today_start:
-                    sent_today += 1
-
+        day_start = today_start_for_config(self.config)
+        sent_today = await self.db.count_touches_sent_on_day(day_start)
         self._sent_today = sent_today
-        logger.debug(f"Synced sent_today counter: {sent_today}")
+        logger.debug(f"Synced sent_today counter from touches: {sent_today}")
         return sent_today

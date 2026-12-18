@@ -46,6 +46,9 @@ LEAD_COLUMNS: tuple[str, ...] = (
     "score_total",
     "next_eligible_at",
     "active_round",
+    "segment",
+    "sub_segment",
+    "source_ref",
 )
 
 # Columns written by the UPDATE branch of upsert(), in statement order.
@@ -63,6 +66,9 @@ LEAD_UPDATE_COLUMNS: tuple[str, ...] = (
     "contact_email",
     "next_eligible_at",
     "active_round",
+    "segment",
+    "sub_segment",
+    "source_ref",
 )
 
 
@@ -98,6 +104,9 @@ def lead_from_mapping(row: Mapping[str, Any]) -> Lead:
             else None
         ),
         active_round=int(row.get("active_round") or 1),
+        segment=row.get("segment") or None,
+        sub_segment=row.get("sub_segment") or None,
+        source_ref=row.get("source_ref") or None,
     )
 
 
@@ -126,6 +135,9 @@ def lead_insert_values(lead: Lead) -> list[Any]:
         lead.score.total if lead.score else None,
         lead.next_eligible_at.isoformat() if lead.next_eligible_at else None,
         lead.active_round,
+        lead.segment,
+        lead.sub_segment,
+        lead.source_ref,
     ]
 
 
@@ -149,6 +161,9 @@ def lead_update_values(lead: Lead) -> list[Any]:
         lead.contact.email,
         lead.next_eligible_at.isoformat() if lead.next_eligible_at else None,
         lead.active_round,
+        lead.segment,
+        lead.sub_segment,
+        lead.source_ref,
     ]
 
 

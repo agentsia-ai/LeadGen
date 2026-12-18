@@ -184,7 +184,7 @@ async def test_send_outreach_refuses_deferred(
     scored_lead.status = LeadStatus.DEFERRED
     await mcp_env.upsert(scored_lead)
 
-    async def fake_send(self, to_email, to_name, subject, body):
+    async def fake_send(self, to_email, to_name, subject, body, **kwargs):
         raise AssertionError("should not send inert lead")
 
     monkeypatch.setattr("leadgen.outreach.email.EmailSender._send", fake_send)
@@ -222,7 +222,8 @@ async def test_send_batch_skips_deferred(
     summary = await sender.send_batch([scored_lead])
 
     assert summary["sent"] == 0
-    assert summary["skipped"] == 1
+    assert summary["would_send"] == 0
+    assert summary["blocked"] == 1
 
     stored = await initialized_db.get(scored_lead.id)
     assert stored is not None

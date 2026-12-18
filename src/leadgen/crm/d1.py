@@ -490,6 +490,8 @@ class D1Database(LeadIdentityMixin):
         self,
         status: LeadStatus | None = None,
         min_score: float | None = None,
+        segment: str | None = None,
+        sub_segment: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Lead]:
@@ -503,6 +505,12 @@ class D1Database(LeadIdentityMixin):
         if min_score is not None:
             conditions.append("score_total >= ?")
             params.append(min_score)
+        if segment is not None:
+            conditions.append("segment = ?")
+            params.append(segment)
+        if sub_segment is not None:
+            conditions.append("sub_segment = ?")
+            params.append(sub_segment)
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         params += [limit, offset]
@@ -669,14 +677,15 @@ class D1Database(LeadIdentityMixin):
                         status=?, contact_json=?, company_json=?, score_json=?,
                         outreach_json=?, notes=?, tags_json=?, updated_at=?,
                         score_total=?, company_name=?, contact_email=?,
-                        next_eligible_at=?, active_round=?
+                        next_eligible_at=?, active_round=?,
+                        segment=?, sub_segment=?, source_ref=?
                     WHERE id=?
                     """,
                     [*lead_update_values(target), existing_id],
                 )
                 return False
             await self.client.query(
-                "INSERT INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 lead_insert_values(target),
             )
             return True
@@ -803,6 +812,20 @@ class D1Database(LeadIdentityMixin):
             [day_start.isoformat()],
         )
         return int(result.scalar(0) or 0)
+
+    async def get_first_touch_in_round(
+        self, lead_id: str, round_num: int
+    ) -> dict | None:
+        result = await self.client.query(
+            """
+            SELECT * FROM touches
+            WHERE lead_id = ? AND round = ?
+            ORDER BY touch_in_round ASC, sent_at ASC
+            LIMIT 1
+            """,
+            [lead_id, round_num],
+        )
+        return result.rows[0] if result.rows else None
 
     async def get_latest_touch(self, lead_id: str) -> dict | None:
         result = await self.client.query(

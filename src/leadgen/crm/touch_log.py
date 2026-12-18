@@ -85,6 +85,8 @@ def build_touch_row(
     sent_at: datetime,
     touch_overall: int,
     send_index_today: int,
+    message_id: str | None = None,
+    in_reply_to: str | None = None,
 ) -> dict[str, Any]:
     """Build column values for an insert into ``touches``."""
     return {
@@ -112,11 +114,20 @@ def build_touch_row(
         "send_index_today": send_index_today,
         "calendar_ref": record.calendar_ref,
         "days_to_calendar_ref": record.days_to_calendar_ref,
-        "message_id": None,
-        "in_reply_to": None,
+        "message_id": message_id,
+        "in_reply_to": in_reply_to,
     }
 
 
 def today_start_utc(as_of: datetime | None = None) -> datetime:
     ref = as_of or now_utc()
     return ref.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def today_start_for_config(
+    config: LeadGenConfig,
+    as_of: datetime | None = None,
+) -> datetime:
+    from leadgen._time import day_start_for_tz
+
+    return day_start_for_tz(config.outreach.timezone, as_of)

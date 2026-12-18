@@ -75,17 +75,25 @@ def test_classify_suppression_reason_maps_legacy() -> None:
         "kind": "canonical",
         "canonical": "declined",
         "stored": "closed_lost",
+        "note": "",
     }
     assert classify_suppression_reason("declined") == {
         "kind": "canonical",
         "canonical": "declined",
         "stored": "declined",
+        "note": "",
     }
     assert classify_suppression_reason("exhausted") == {
         "kind": "legacy",
         "canonical": "legacy",
         "stored": "exhausted",
+        "note": "",
     }
+    prefixed = classify_suppression_reason(
+        "icp_mismatch: VC-backed insurtech, recurring off-ICP"
+    )
+    assert prefixed["canonical"] == "icp_mismatch"
+    assert "insurtech" in prefixed["note"]
 
 
 @pytest.mark.asyncio

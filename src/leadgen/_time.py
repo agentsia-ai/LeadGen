@@ -11,6 +11,7 @@ re-exported at the package level — engine internals + tests only.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 
 def now_utc() -> datetime:
@@ -49,3 +50,20 @@ def parse_iso(s: str | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def day_start_for_tz(
+    tz_name: str,
+    as_of: datetime | None = None,
+) -> datetime:
+    """UTC instant of local midnight for *tz_name* on the day containing *as_of*."""
+    ref = as_of if as_of is not None else now_utc()
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    try:
+        tz = ZoneInfo((tz_name or "UTC").strip() or "UTC")
+    except Exception:
+        tz = ZoneInfo("UTC")
+    local = ref.astimezone(tz)
+    local_midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return local_midnight.astimezone(timezone.utc)

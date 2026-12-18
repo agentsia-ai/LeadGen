@@ -54,9 +54,32 @@ class ValuePropConfig(BaseModel):
     proof_points: list[str] = []
 
 
+class OrgLimitsConfig(BaseModel):
+    """Optional per-organization outreach throttle (disabled when enabled=false)."""
+
+    enabled: bool = False
+    # org_name: match lead company.name (dedup key). email_domain: last two labels
+    # of the contact email domain (e.g. med.uvm.edu -> uvm.edu). Wrong for some
+    # public suffixes (e.g. co.uk) — prefer org_name when that matters.
+    org_key: str = "org_name"
+    max_active_per_org: int = 3
+    pause_on: list[str] = Field(default_factory=lambda: ["complaint", "opted_out"])
+    pause_days: int = 90
+
+    @field_validator("org_key")
+    @classmethod
+    def valid_org_key(cls, v: str) -> str:
+        key = (v or "org_name").strip().lower()
+        if key not in ("org_name", "email_domain"):
+            raise ValueError("outreach.org_limits.org_key must be org_name or email_domain")
+        return key
+
+
 class OutreachConfig(BaseModel):
     tone: str = "friendly-professional"
     daily_email_limit: int = 30
+    # IANA timezone for daily send cap (midnight boundary). Default UTC.
+    timezone: str = "UTC"
     follow_up_days: list[int] = [3, 7, 14]
     # Total emails per outreach round (initial + follow-ups). Default 3 = initial + 2 follow-ups.
     touches_per_round: int = 3
@@ -66,9 +89,12 @@ class OutreachConfig(BaseModel):
     from_identity: str = "operator"
     # Subject casing applied after the model drafts: "sentence" or "lowercase".
     subject_casing: str = "sentence"
-    # Deterministic opening line prepended to the body. Use {first_name}.
-    # Empty string disables the greeting line. Default: "{first_name},"
+    # Deterministic opening line prepended to the body.
+    # Placeholders: {first_name}, {last_name}, {full_name}. Empty disables.
     greeting_format: str = "{first_name},"
+    # Per-segment greeting override; falls back to greeting_format.
+    greeting_by_segment: dict[str, str] = Field(default_factory=dict)
+    org_limits: OrgLimitsConfig = Field(default_factory=OrgLimitsConfig)
     # Plain visible URLs appended to the deterministic footer (not anchor text).
     booking_url: str = ""
     footer_links: list[str] = []
@@ -164,6 +190,8 @@ class AIConfig(BaseModel):
     scorer_prompt_path: str | None = None
     drafter_prompt_path: str | None = None
     followup_prompt_path: str | None = None
+    # raw_data keys (plus raw_data["import"]) exposed in the drafter prospect block.
+    prompt_attribute_keys: list[str] = Field(default_factory=list)
 
 
 class LeadGenConfig(BaseModel):

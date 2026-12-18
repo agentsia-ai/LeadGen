@@ -134,7 +134,8 @@ You can now say things like:
 | Tool                  | What it does                                                                              |
 |-----------------------|-------------------------------------------------------------------------------------------|
 | `get_pipeline`        | Pipeline summary with counts by status                                                    |
-| `search_leads`        | Filter leads by status, score, limit                                                      |
+| `search_leads`        | Filter leads by status, score, segment, sub_segment, limit                                |
+| `org_status`          | Open outreach rounds and org pause state (`outreach.org_limits`)                          |
 | `fetch_new_leads`     | Pull fresh leads from Hunter (domain), PDL, or Apollo                                     |
 | `score_leads`         | AI-score a batch of new leads (uses the injected scorer class)                            |
 | `draft_outreach`      | Generate personalized email drafts (uses the injected drafter class)                      |

@@ -200,6 +200,9 @@ class Lead(BaseModel):
     # leads are NOT verified on-vertical and must not be treated as exact-ICP.
     industry_relaxed: bool = False
     raw_data: dict = {}          # original API response, preserved for debugging
+    segment: Optional[str] = None
+    sub_segment: Optional[str] = None
+    source_ref: Optional[str] = None
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)
     next_eligible_at: datetime | None = None

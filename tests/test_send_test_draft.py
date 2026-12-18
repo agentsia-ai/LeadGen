@@ -13,7 +13,7 @@ async def test_send_test_draft_prefixes_subject_and_skips_daily_limit(
 ) -> None:
     captured: dict = {}
 
-    async def fake_send(self, to_email, to_name, subject, body):
+    async def fake_send(self, to_email, to_name, subject, body, **kwargs):
         captured.update(
             to_email=to_email, to_name=to_name, subject=subject, body=body
         )

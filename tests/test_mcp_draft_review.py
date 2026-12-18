@@ -75,7 +75,7 @@ async def test_send_test_draft_delivers_without_mutating_lead(
 
     sent_to: list[str] = []
 
-    async def fake_send(self, to_email, to_name, subject, body):
+    async def fake_send(self, to_email, to_name, subject, body, **kwargs):
         sent_to.append(to_email)
         assert subject == "[TEST] Hello"
         assert body == "Full draft body"
@@ -229,7 +229,7 @@ async def test_send_outreach_sends_approved_and_returns_audit_fields(
 
     sent_to: list[str] = []
 
-    async def fake_send(self, to_email, to_name, subject, body):
+    async def fake_send(self, to_email, to_name, subject, body, **kwargs):
         sent_to.append(to_email)
         assert subject == "Hello"
         assert body == "Production body"
@@ -455,7 +455,7 @@ async def test_send_outreach_sends_approved_followup_and_advances_step(
     scored_lead.status = LeadStatus.CONTACTED
     await mcp_env.upsert(scored_lead)
 
-    async def fake_send(self, to_email, to_name, subject, body):
+    async def fake_send(self, to_email, to_name, subject, body, **kwargs):
         assert subject == "Re: Initial"
         assert body == "Follow-up body"
         return True

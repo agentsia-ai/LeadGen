@@ -16,6 +16,9 @@ ADD_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "leads": (
         ("next_eligible_at", "next_eligible_at TEXT"),
         ("active_round", "active_round INTEGER NOT NULL DEFAULT 1"),
+        ("segment", "segment TEXT"),
+        ("sub_segment", "sub_segment TEXT"),
+        ("source_ref", "source_ref TEXT"),
     ),
     "suppressions": (
         ("evidence", "evidence TEXT DEFAULT ''"),

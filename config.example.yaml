@@ -103,8 +103,22 @@ outreach:
 
   # Subject casing after drafting: "sentence" (default) or "lowercase".
   subject_casing: "sentence"
-  # Deterministic greeting prepended to the body. Use {first_name}. Empty disables.
+  # Daily cap uses touches sent since local midnight in this IANA timezone (default UTC).
+  timezone: "UTC"
+
+  # Deterministic greeting prepended to the body.
+  # Placeholders: {first_name}, {last_name}, {full_name}. Empty disables.
   greeting_format: "{first_name},"
+  # greeting_by_segment:
+  #   academia: "Hi Dr. {last_name},"
+
+  # Optional per-organization throttle (disabled unless enabled: true).
+  # org_limits:
+  #   enabled: true
+  #   org_key: org_name          # or email_domain (last two labels; weak for co.uk etc.)
+  #   max_active_per_org: 3
+  #   pause_on: [complaint, opted_out]
+  #   pause_days: 90
 
   # Plain visible footer URLs (display URL = actual URL, no shorteners).
   booking_url: ""
@@ -126,6 +140,8 @@ outreach:
 # Leave commented to use the built-in generic prompts.
 ai:
   model: "claude-sonnet-4-20250514"
+  # Keys from raw_data["import"] and raw_data listed here appear in draft prompts only.
+  # prompt_attribute_keys: ["grant_number", "program"]
   # scorer_prompt_path: "./prompts/scorer.txt"
   # drafter_prompt_path: "./prompts/drafter.txt"
   # followup_prompt_path: "./prompts/followup.txt"
