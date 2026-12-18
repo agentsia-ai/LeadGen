@@ -86,8 +86,11 @@ outreach:
   # Follow-up sequence timing (days after initial)
   follow_up_days: [3, 7, 14]
 
-  # Max follow-ups per lead before marking cold
-  max_follow_ups: 3
+  # Total emails per outreach round (initial + follow-ups). 3 = initial + 2 follow-ups.
+  touches_per_round: 3
+
+  # Deprecated — use touches_per_round. Kept for older configs; same meaning when only this is set.
+  # max_follow_ups: 3
 
   # Require human approval before sending? Recommended: true.
   require_approval: true

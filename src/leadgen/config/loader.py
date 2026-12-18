@@ -5,13 +5,16 @@ Loads and validates client config from YAML + environment variables.
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+logger = logging.getLogger(__name__)
 
 # .env is an OPTIONAL local-dev convenience, never required. In production
 # secrets are injected as real environment variables (e.g. via Doppler), so we
@@ -55,7 +58,9 @@ class OutreachConfig(BaseModel):
     tone: str = "friendly-professional"
     daily_email_limit: int = 30
     follow_up_days: list[int] = [3, 7, 14]
-    max_follow_ups: int = 3
+    # Total emails per outreach round (initial + follow-ups). Default 3 = initial + 2 follow-ups.
+    touches_per_round: int = 3
+    max_follow_ups: int = 3  # deprecated: use touches_per_round
     require_approval: bool = True
     # Cold outreach From/Reply-To identity: "operator" (human) or "agent" (persona).
     from_identity: str = "operator"
@@ -68,6 +73,29 @@ class OutreachConfig(BaseModel):
     booking_url: str = ""
     footer_links: list[str] = []
     signature: str = ""
+
+    @model_validator(mode="after")
+    def _apply_touch_limit_aliases(self) -> Self:
+        """Map deprecated max_follow_ups to touches_per_round for existing configs."""
+        fields_set = self.model_fields_set
+        used_legacy = "max_follow_ups" in fields_set
+        used_new = "touches_per_round" in fields_set
+        if used_legacy and not used_new:
+            object.__setattr__(self, "touches_per_round", self.max_follow_ups)
+            logger.warning(
+                "outreach.max_follow_ups is deprecated; use outreach.touches_per_round "
+                "(total emails per round: initial plus follow-ups). "
+                "Mapped max_follow_ups=%s to touches_per_round.",
+                self.max_follow_ups,
+            )
+        elif used_legacy and used_new:
+            logger.warning(
+                "outreach.max_follow_ups is deprecated; touch limits use "
+                "touches_per_round=%s (max_follow_ups=%s is ignored).",
+                self.touches_per_round,
+                self.max_follow_ups,
+            )
+        return self
 
 
 class SourcesConfig(BaseModel):
