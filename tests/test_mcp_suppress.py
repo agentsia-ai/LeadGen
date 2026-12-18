@@ -69,13 +69,13 @@ async def test_suppress_lead_via_name_company(mcp_env) -> None:
         {
             "name": "Bob Smith",
             "company": "JunkCo",
-            "reason": "exhausted",
+            "reason": "manual",
         },
     )
     payload = json.loads(result[0].text)
 
     assert payload["added"] is True
-    assert payload["reason"] == "exhausted"
+    assert payload["reason"] == "manual"
     assert payload["display_name"] == "Bob Smith"
     assert payload["company_name"] == "JunkCo"
 
@@ -88,7 +88,7 @@ async def test_suppress_lead_via_name_company(mcp_env) -> None:
     )
     blocked, reason = await check_lead_suppressed(mcp_env, incoming)
     assert blocked is True
-    assert reason == "exhausted"
+    assert reason == "manual"
 
 
 @pytest.mark.asyncio
@@ -148,7 +148,7 @@ async def test_suppressed_lead_skipped_on_re_fetch(
 
     await mcp_server.call_tool(
         "suppress_lead",
-        {"lead_id": sample_lead.id, "reason": "replied_no"},
+        {"lead_id": sample_lead.id, "reason": "declined"},
     )
 
     refetch = sample_lead.model_copy(deep=True)

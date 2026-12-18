@@ -53,7 +53,7 @@ async def test_closed_lost_adds_identity_to_suppression_set(
     assert key is not None
     suppressed, reason = await initialized_db.is_suppression_key(key)
     assert suppressed is True
-    assert reason == "closed_lost"
+    assert reason == "declined"
 
 
 @pytest.mark.asyncio
@@ -73,7 +73,7 @@ async def test_subsequent_pull_skips_suppressed_identity_before_insert(
 
     blocked, reason = await check_lead_suppressed(initialized_db, refetch)
     assert blocked is True
-    assert reason == "closed_lost"
+    assert reason == "declined"
 
     # Fetch path skips upsert when suppressed — no row re-inserted
     assert await initialized_db.count_all() == 0
@@ -138,4 +138,4 @@ async def test_replied_no_tag_triggers_suppression(
     key = initialized_db.identity_key_from_lead(lead)
     suppressed, reason = await initialized_db.is_suppression_key(key)
     assert suppressed is True
-    assert reason == "replied-no"
+    assert reason == "declined"
