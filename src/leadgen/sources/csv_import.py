@@ -3,6 +3,7 @@ LeadGen CSV Import Lead Source
 Imports leads from CSV files (manual upload or watch folder).
 
 Supports flexible column mapping for common header variations.
+Unknown columns are stored under ``raw_data["import"]``.
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ from leadgen.models import CompanyInfo, ContactInfo, Lead, LeadSource, split_com
 
 logger = logging.getLogger(__name__)
 
-# Flexible column name mapping (case-insensitive, strip whitespace)
 COLUMN_ALIASES = {
     "first_name": ["first_name", "firstname", "first name", "given_name"],
     "last_name": ["last_name", "lastname", "last name", "surname", "family_name"],
@@ -31,6 +31,9 @@ COLUMN_ALIASES = {
     "city": ["city"],
     "state": ["state", "region"],
     "country": ["country"],
+    "segment": ["segment"],
+    "sub_segment": ["sub_segment", "subsegment", "sub-segment"],
+    "source_ref": ["source_ref", "source_ref_id", "ref", "reference"],
 }
 
 
@@ -39,7 +42,6 @@ def _normalize_header(h: str) -> str:
 
 
 def _find_column(headers: list[str], aliases: list[str]) -> str | None:
-    """Find first header matching any alias."""
     normalized = {_normalize_header(h): h for h in headers}
     for alias in aliases:
         key = _normalize_header(alias)
@@ -48,9 +50,16 @@ def _find_column(headers: list[str], aliases: list[str]) -> str | None:
     return None
 
 
+def _header_maps_to_field(normalized_header: str) -> str | None:
+    for field, aliases in COLUMN_ALIASES.items():
+        for alias in aliases:
+            if _normalize_header(alias) == normalized_header:
+                return field
+    return None
+
+
 def _parse_row(row: dict, headers: list[str]) -> Lead | None:
-    """Map a CSV row to a Lead. Returns None if row has no usable data."""
-    col_map = {}
+    col_map: dict[str, str | None] = {}
     for field, aliases in COLUMN_ALIASES.items():
         col_map[field] = _find_column(headers, aliases)
 
@@ -98,20 +107,35 @@ def _parse_row(row: dict, headers: list[str]) -> Lead | None:
         country=get("country") or "US",
     )
 
+    import_extra: dict[str, str] = {}
+    mapped_cols = {c for c in col_map.values() if c}
+    for header in headers:
+        if header in mapped_cols:
+            continue
+        norm = _normalize_header(header)
+        if _header_maps_to_field(norm):
+            continue
+        val = (row.get(header) or "").strip()
+        if val:
+            import_extra[header] = val
+
+    raw_data: dict = {}
+    if import_extra:
+        raw_data["import"] = import_extra
+
     return Lead(
         source=LeadSource.CSV_IMPORT,
         contact=contact,
         company=company_info,
-        raw_data=dict(row),
+        segment=get("segment"),
+        sub_segment=get("sub_segment"),
+        source_ref=get("source_ref"),
+        raw_data=raw_data,
     )
 
 
 class CSVImportConnector:
-    """
-    Imports leads from CSV files.
-
-    Supports flexible column names. See COLUMN_ALIASES for mappings.
-    """
+    """Imports leads from CSV files."""
 
     def __init__(self, config: LeadGenConfig, keys: APIKeys):
         self.config = config
@@ -126,7 +150,6 @@ class CSVImportConnector:
         pass
 
     async def import_file(self, path: str | Path) -> list[Lead]:
-        """Import leads from a single CSV file."""
         path = Path(path)
         if not path.exists():
             logger.error(f"CSV file not found: {path}")
@@ -147,7 +170,6 @@ class CSVImportConnector:
         return leads
 
     async def import_from_folder(self, limit: int = 500) -> list[Lead]:
-        """Scan watch folder for CSV files and import leads."""
         if not self.watch_folder.exists():
             logger.warning(f"CSV watch folder does not exist: {self.watch_folder}")
             return []

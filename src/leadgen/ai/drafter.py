@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import string
 from pathlib import Path
 
 import anthropic
@@ -24,6 +25,7 @@ import anthropic
 from leadgen.ai.prompt_util import prompt_version_hash
 from leadgen.config.loader import APIKeys, LeadGenConfig
 from leadgen.models import Lead, OutreachRecord
+from leadgen.outreach.subject import followup_subject_for_round
 from leadgen.text import (
     looks_like_acronym,
     name_tokens,
@@ -131,6 +133,9 @@ class OutreachDrafter:
         }
         tone = tone_map.get(self.config.outreach.tone, "friendly-professional")
 
+        attrs = self._prospect_attributes_block(lead)
+        attrs_block = f"\n{attrs}\n" if attrs else ""
+
         return f"""Write a cold outreach email from {op.operator_name} ({op.operator_title}) 
 to {lead.display_name} at {self._display_company_name(lead)}.
 
@@ -151,7 +156,7 @@ Location: {lead.company.city}, {lead.company.state}
 Description: {lead.company.description or 'Not available'}
 Technologies: {', '.join(lead.company.technologies[:5]) if lead.company.technologies else 'Unknown'}
 ICP Score Reasoning: {lead.score.reasoning if lead.score else 'Not scored'}
-
+{attrs_block}
 === TONE ===
 {tone}
 
@@ -265,9 +270,14 @@ Keep it very short. Add a new angle or value point. Don't be pushy."""
 
         data = self._parse_json_response(response.content[0].text)
         touch_in_round = step + 1
+        first_subject = self._first_sent_subject_in_round(lead)
+        if first_subject:
+            subject = followup_subject_for_round(first_subject)
+        else:
+            subject = data["subject"]
         record = OutreachRecord(
             type="email",
-            subject=self._normalize_subject(data["subject"], lead),
+            subject=self._normalize_subject(subject, lead),
             body=self._format_body(data["body"], lead),
             round=lead.active_round,
             touch_in_round=touch_in_round,
@@ -397,17 +407,86 @@ Keep it very short. Add a new angle or value point. Don't be pushy."""
         result = self._apply_token_forms(result, self._person_name_forms(lead))
         return result
 
-    def _build_greeting(self, lead: Lead) -> str:
-        """Deterministic opening line from config (e.g. 'Hi {first_name},')."""
-        fmt = (self.config.outreach.greeting_format or "").strip()
-        if not fmt:
+    def _prospect_attributes_block(self, lead: Lead) -> str:
+        keys = self.config.ai.prompt_attribute_keys
+        if not keys:
             return ""
+        import_map = lead.raw_data.get("import") or {}
+        lines: list[str] = []
+        for key in keys:
+            val = import_map.get(key)
+            if val is None and key in lead.raw_data:
+                val = lead.raw_data.get(key)
+            if val is None:
+                continue
+            text = str(val).strip()
+            if text:
+                lines.append(f"{key}: {text}")
+        if not lines:
+            return ""
+        return "=== PROSPECT ATTRIBUTES ===\n" + "\n".join(lines)
+
+    @staticmethod
+    def _first_sent_subject_in_round(lead: Lead) -> str | None:
+        sent = [
+            r
+            for r in lead.outreach_history
+            if r.round == lead.active_round and r.sent_at is not None
+        ]
+        if not sent:
+            return None
+        first = min(sent, key=lambda r: (r.touch_in_round, r.sent_at))
+        return first.subject
+
+    def _greeting_name_values(self, lead: Lead) -> dict[str, str]:
         first = (lead.contact.first_name or "").strip()
+        last = (lead.contact.last_name or "").strip()
         if not first and lead.display_name:
-            first = lead.display_name.split()[0]
-        if not first:
-            return ""
-        return fmt.format(first_name=self._title_case_name(first))
+            parts = lead.display_name.split()
+            if parts:
+                first = parts[0]
+            if len(parts) > 1 and not last:
+                last = parts[-1]
+        full = (lead.contact.full_name or lead.display_name or "").strip()
+        return {
+            "first_name": self._title_case_name(first) if first else "",
+            "last_name": self._title_case_name(last) if last else "",
+            "full_name": self._title_case_name(full) if full else "",
+        }
+
+    def _try_format_greeting(self, fmt: str, values: dict[str, str]) -> str | None:
+        fmt = (fmt or "").strip()
+        if not fmt:
+            return None
+        placeholders = [
+            fname
+            for _, fname, _, _ in string.Formatter().parse(fmt)
+            if fname
+        ]
+        for name in placeholders:
+            if name not in values or not (values.get(name) or "").strip():
+                return None
+        try:
+            return fmt.format(**values)
+        except KeyError:
+            return None
+
+    def _build_greeting(self, lead: Lead) -> str:
+        """Deterministic opening line from config (segment override supported)."""
+        values = self._greeting_name_values(lead)
+        segment = (lead.segment or "").strip()
+        by_seg = self.config.outreach.greeting_by_segment or {}
+        candidates: list[str] = []
+        if segment and segment in by_seg:
+            candidates.append(by_seg[segment])
+        candidates.append(self.config.outreach.greeting_format or "")
+        candidates.append("Hi,")
+
+        for fmt in candidates:
+            rendered = self._try_format_greeting(fmt, values)
+            if rendered:
+                return rendered
+        return ""
 
     def _strip_model_greeting(self, body: str, lead: Lead) -> str:
         """Remove model-generated opening greetings so the engine owns the salutation."""
