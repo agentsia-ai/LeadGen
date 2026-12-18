@@ -349,7 +349,8 @@ class LeadDatabase(LeadIdentityMixin):
                             status=?, contact_json=?, company_json=?, score_json=?,
                             outreach_json=?, notes=?, tags_json=?, updated_at=?,
                             score_total=?, company_name=?, contact_email=?,
-                            next_eligible_at=?, active_round=?
+                            next_eligible_at=?, active_round=?,
+                            segment=?, sub_segment=?, source_ref=?
                         WHERE id=?
                     """, (*lead_update_values(target), existing_id))
                     await db.commit()
@@ -357,7 +358,7 @@ class LeadDatabase(LeadIdentityMixin):
                 else:
                     await db.execute("""
                         INSERT INTO leads VALUES (
-                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                         )
                     """, lead_insert_values(target))
                     await db.commit()
@@ -390,6 +391,8 @@ class LeadDatabase(LeadIdentityMixin):
         self,
         status: LeadStatus | None = None,
         min_score: float | None = None,
+        segment: str | None = None,
+        sub_segment: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Lead]:
@@ -403,6 +406,12 @@ class LeadDatabase(LeadIdentityMixin):
         if min_score is not None:
             conditions.append("score_total >= ?")
             params.append(min_score)
+        if segment is not None:
+            conditions.append("segment = ?")
+            params.append(segment)
+        if sub_segment is not None:
+            conditions.append("sub_segment = ?")
+            params.append(sub_segment)
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         params += [limit, offset]
@@ -625,6 +634,23 @@ class LeadDatabase(LeadIdentityMixin):
             ) as cur:
                 row = await cur.fetchone()
                 return int(row[0] if row else 0)
+
+    async def get_first_touch_in_round(
+        self, lead_id: str, round_num: int
+    ) -> dict | None:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT * FROM touches
+                WHERE lead_id = ? AND round = ?
+                ORDER BY touch_in_round ASC, sent_at ASC
+                LIMIT 1
+                """,
+                (lead_id, round_num),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def get_latest_touch(self, lead_id: str) -> dict | None:
         async with aiosqlite.connect(self.db_path) as db:
