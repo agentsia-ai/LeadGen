@@ -164,7 +164,11 @@ Write the initial cold outreach email now."""
 
     def _build_followup_prompt(self, lead: Lead, step: int) -> str:
         last = next(
-            (r for r in reversed(lead.outreach_history) if r.sent_at is not None), None
+            (
+                r for r in reversed(lead.outreach_history)
+                if r.sent_at is not None and r.round == lead.active_round
+            ),
+            None,
         )
         previous_context = (
             f"Subject of previous email: {last.subject}\nBody: {last.body[:300]}..."
@@ -230,6 +234,8 @@ Keep it very short. Add a new angle or value point. Don't be pushy."""
             type="email",
             subject=self._normalize_subject(data["subject"], lead),
             body=self._format_body(data["body"], lead),
+            round=lead.active_round,
+            touch_in_round=1,
             sequence_step=0,
         )
 
@@ -255,11 +261,14 @@ Keep it very short. Add a new angle or value point. Don't be pushy."""
         )
 
         data = self._parse_json_response(response.content[0].text)
+        touch_in_round = step + 1
         record = OutreachRecord(
             type="email",
             subject=self._normalize_subject(data["subject"], lead),
             body=self._format_body(data["body"], lead),
-            sequence_step=step,
+            round=lead.active_round,
+            touch_in_round=touch_in_round,
+            sequence_step=touch_in_round - 1,
         )
 
         logger.info(f"Drafted follow-up #{step} for {lead.display_name}")

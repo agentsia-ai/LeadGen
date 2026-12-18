@@ -44,6 +44,8 @@ LEAD_COLUMNS: tuple[str, ...] = (
     "company_name",
     "contact_email",
     "score_total",
+    "next_eligible_at",
+    "active_round",
 )
 
 # Columns written by the UPDATE branch of upsert(), in statement order.
@@ -59,6 +61,8 @@ LEAD_UPDATE_COLUMNS: tuple[str, ...] = (
     "score_total",
     "company_name",
     "contact_email",
+    "next_eligible_at",
+    "active_round",
 )
 
 
@@ -88,6 +92,12 @@ def lead_from_mapping(row: Mapping[str, Any]) -> Lead:
         raw_data=json.loads(row.get("raw_data_json") or "{}"),
         created_at=parse_iso(row["created_at"]),
         updated_at=parse_iso(row["updated_at"]),
+        next_eligible_at=(
+            parse_iso(row["next_eligible_at"])
+            if row.get("next_eligible_at")
+            else None
+        ),
+        active_round=int(row.get("active_round") or 1),
     )
 
 
@@ -114,6 +124,8 @@ def lead_insert_values(lead: Lead) -> list[Any]:
         lead.company.name,
         lead.contact.email,
         lead.score.total if lead.score else None,
+        lead.next_eligible_at.isoformat() if lead.next_eligible_at else None,
+        lead.active_round,
     ]
 
 
@@ -135,6 +147,8 @@ def lead_update_values(lead: Lead) -> list[Any]:
         lead.score.total if lead.score else None,
         lead.company.name,
         lead.contact.email,
+        lead.next_eligible_at.isoformat() if lead.next_eligible_at else None,
+        lead.active_round,
     ]
 
 

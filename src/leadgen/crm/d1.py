@@ -74,11 +74,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+from datetime import datetime
 from typing import Any
 
 import httpx
 
 from leadgen._time import now_utc
+from leadgen.crm.migrations import apply_add_column_migrations
 from leadgen.crm._shared import (
     LeadIdentityMixin,
     lead_from_mapping,
@@ -301,9 +303,23 @@ class D1Database(LeadIdentityMixin):
         # avoids depending on DDL being accepted inside a D1 batch.
         for statement in _SCHEMA_STATEMENTS:
             await self.client.query(statement)
+        await self._apply_migrations()
         await self._backfill_suppressions()
         self._initialized = True
         logger.info("D1 database initialized via %s", self.client.url)
+
+    async def _apply_migrations(self) -> None:
+        async def existing_columns(table: str) -> set[str]:
+            result = await self.client.query(f"PRAGMA table_info({table})")
+            return {row["name"] for row in result.rows}
+
+        async def add_column(statement: str) -> None:
+            await self.client.query(statement)
+
+        await apply_add_column_migrations(
+            existing_columns=existing_columns,
+            add_column=add_column,
+        )
 
     # ── Suppressions ─────────────────────────────────────────────────────────
 
@@ -316,14 +332,15 @@ class D1Database(LeadIdentityMixin):
         display_name: str | None = None,
         company_name: str | None = None,
         notes: str = "",
+        evidence: str = "",
     ) -> bool:
         """Insert a suppression record. Returns True if newly added."""
         result = await self.client.query(
             """
             INSERT OR IGNORE INTO suppressions
                 (suppression_key, reason, source_lead_id, display_name,
-                 company_name, created_at, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                 company_name, created_at, notes, evidence)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 suppression_key,
@@ -333,6 +350,7 @@ class D1Database(LeadIdentityMixin):
                 company_name,
                 now_utc().isoformat(),
                 notes,
+                evidence,
             ],
         )
         return result.changes > 0
@@ -372,9 +390,12 @@ class D1Database(LeadIdentityMixin):
         apply would leave the suppression set inconsistent with the lead
         statuses that justify it.
         """
-        from leadgen.crm.suppression import SUPPRESSION_TAGS
+        from leadgen.crm.suppression import (
+            STATUS_TO_SUPPRESSION_REASON,
+            SUPPRESSION_TAGS,
+        )
 
-        terminal_statuses = {"closed_lost", "unsubscribed"}
+        terminal_statuses = {s.value for s in STATUS_TO_SUPPRESSION_REASON}
         result = await self.client.query(
             "SELECT id, status, contact_json, company_json, tags_json, "
             "company_name FROM leads"
@@ -390,7 +411,12 @@ class D1Database(LeadIdentityMixin):
             )
             if row["status"] not in terminal_statuses and not tag_reason:
                 continue
-            reason = row["status"] if row["status"] in terminal_statuses else tag_reason
+            if row["status"] in terminal_statuses:
+                reason = STATUS_TO_SUPPRESSION_REASON[LeadStatus(row["status"])]
+            elif tag_reason == "replied-no":
+                reason = "declined"
+            else:
+                reason = "manual"
             contact = json.loads(row["contact_json"])
             company = json.loads(row["company_json"])
             key = self._name_company_key(contact, company)
@@ -403,8 +429,8 @@ class D1Database(LeadIdentityMixin):
                 """
                 INSERT OR IGNORE INTO suppressions
                     (suppression_key, reason, source_lead_id, display_name,
-                     company_name, created_at, notes)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                     company_name, created_at, notes, evidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     key,
@@ -413,6 +439,7 @@ class D1Database(LeadIdentityMixin):
                     full_name or None,
                     row.get("company_name"),
                     now,
+                    "",
                     "",
                 ],
             ))
@@ -506,6 +533,51 @@ class D1Database(LeadIdentityMixin):
         )
         return {row["status"]: int(row["n"]) for row in result.rows}
 
+    async def list_reengagement_candidates(self, as_of: datetime) -> list[Lead]:
+        """Leads in no_response status eligible for ``start_next_round``."""
+        iso = as_of.isoformat()
+        result = await self.client.query(
+            """
+            SELECT * FROM leads
+            WHERE status = ?
+              AND next_eligible_at IS NOT NULL
+              AND next_eligible_at <= ?
+            ORDER BY next_eligible_at
+            """,
+            [LeadStatus.NO_RESPONSE.value, iso],
+        )
+        candidates = [lead_from_mapping(row) for row in result.rows]
+        eligible: list[Lead] = []
+        for lead in candidates:
+            suppressed, _ = await self.check_lead_suppressed(lead)
+            if not suppressed:
+                eligible.append(lead)
+        return eligible
+
+    async def list_round_complete(
+        self,
+        as_of: datetime,
+        quiet_days: int,
+        touches_per_round: int,
+    ) -> list[Lead]:
+        """Leads that exhausted a round with no reply and sufficient quiet time."""
+        contacted = await self.list(status=LeadStatus.CONTACTED, limit=10_000)
+        following = await self.list(status=LeadStatus.FOLLOWING_UP, limit=10_000)
+        complete: list[Lead] = []
+        for lead in contacted + following:
+            if not lead.is_round_complete(
+                touches_per_round=touches_per_round,
+                as_of=as_of,
+                quiet_days=quiet_days,
+                check_quiet=True,
+            ):
+                continue
+            suppressed, _ = await self.check_lead_suppressed(lead)
+            if suppressed:
+                continue
+            complete.append(lead)
+        return complete
+
     async def find_duplicates(self) -> list[tuple[str, list[str]]]:
         """Find duplicate leads. Returns (dedupe_key, [lead_ids]) for groups with >1.
 
@@ -594,14 +666,15 @@ class D1Database(LeadIdentityMixin):
                     UPDATE leads SET
                         status=?, contact_json=?, company_json=?, score_json=?,
                         outreach_json=?, notes=?, tags_json=?, updated_at=?,
-                        score_total=?, company_name=?, contact_email=?
+                        score_total=?, company_name=?, contact_email=?,
+                        next_eligible_at=?, active_round=?
                     WHERE id=?
                     """,
                     [*lead_update_values(target), existing_id],
                 )
                 return False
             await self.client.query(
-                "INSERT INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 lead_insert_values(target),
             )
             return True

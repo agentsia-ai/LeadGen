@@ -14,10 +14,36 @@ from leadgen.models import Lead, LeadStatus
 if TYPE_CHECKING:
     from leadgen.crm.database import LeadDatabase
 
-SUPPRESSION_STATUSES = frozenset({
-    LeadStatus.CLOSED_LOST,
-    LeadStatus.UNSUBSCRIBED,
+# Canonical reasons written on new suppression rows.
+SUPPRESSION_REASONS = frozenset({
+    "declined",
+    "opted_out",
+    "bounce_hard",
+    "complaint",
+    "converted",
+    "icp_mismatch",
+    "manual",
 })
+
+# Legacy DB / tag / status strings mapped for operator reporting only.
+LEGACY_SUPPRESSION_REASON_MAP: dict[str, str] = {
+    "closed_lost": "declined",
+    "unsubscribed": "opted_out",
+    "bounced": "bounce_hard",
+    "replied-no": "declined",
+    "replied_no": "declined",
+    "do-not-contact": "manual",
+    "dnc": "manual",
+}
+
+STATUS_TO_SUPPRESSION_REASON: dict[LeadStatus, str] = {
+    LeadStatus.CLOSED_LOST: "declined",
+    LeadStatus.UNSUBSCRIBED: "opted_out",
+    LeadStatus.BOUNCED: "bounce_hard",
+    LeadStatus.CONVERTED: "converted",
+}
+
+SUPPRESSION_STATUSES = frozenset(STATUS_TO_SUPPRESSION_REASON.keys())
 
 SUPPRESSION_TAGS = frozenset({
     "replied-no",
@@ -26,17 +52,41 @@ SUPPRESSION_TAGS = frozenset({
 })
 
 
+def classify_suppression_reason(stored_reason: str) -> dict[str, str]:
+    """Map a stored reason to a canonical label for reporting.
+
+    Returns ``{"kind": "canonical"|"legacy", "canonical": ..., "stored": ...}``.
+    If *stored_reason* is already canonical, ``canonical`` equals ``stored``.
+    Unmapped values return ``kind: legacy`` and ``canonical: legacy``.
+    """
+    stored = (stored_reason or "").strip()
+    if stored in SUPPRESSION_REASONS:
+        return {"kind": "canonical", "canonical": stored, "stored": stored}
+    mapped = LEGACY_SUPPRESSION_REASON_MAP.get(stored.lower())
+    if mapped:
+        return {"kind": "canonical", "canonical": mapped, "stored": stored}
+    return {"kind": "legacy", "canonical": "legacy", "stored": stored}
+
+
 def lead_triggers_suppression(lead: Lead) -> str | None:
-    """Return the suppression reason if *lead* should be on the suppression set."""
+    """Return the canonical suppression reason if *lead* should be suppressed."""
     if lead.status in SUPPRESSION_STATUSES:
-        return lead.status.value
+        return STATUS_TO_SUPPRESSION_REASON[lead.status]
     for tag in lead.tags:
-        if tag.lower() in SUPPRESSION_TAGS:
-            return tag.lower()
+        low = tag.lower()
+        if low == "replied-no":
+            return "declined"
+        if low in ("do-not-contact", "dnc"):
+            return "manual"
     return None
 
 
-async def sync_suppression_from_lead(db: LeadDatabase, lead: Lead) -> bool:
+async def sync_suppression_from_lead(
+    db: LeadDatabase,
+    lead: Lead,
+    *,
+    evidence: str | None = None,
+) -> bool:
     """Add *lead* to the suppression set when status/tags warrant it.
 
     Only the name+company identity key is recorded — not the domain — so
@@ -58,6 +108,7 @@ async def sync_suppression_from_lead(db: LeadDatabase, lead: Lead) -> bool:
         source_lead_id=lead.id,
         display_name=lead.display_name,
         company_name=lead.company.name,
+        evidence=evidence or "",
     )
 
 
@@ -94,6 +145,7 @@ async def add_operator_suppression(
     company: str | None = None,
     domain: str | None = None,
     reason: str = "manual",
+    evidence: str = "",
 ) -> dict:
     """Add a manual suppression (MCP/CLI). One explicit target required."""
     if _suppression_target_modes(
@@ -103,7 +155,14 @@ async def add_operator_suppression(
             "error": "Specify exactly one of: lead_id, domain, or both name and company.",
         }
 
-    reason = reason or "manual"
+    reason = (reason or "manual").strip()
+    if reason not in SUPPRESSION_REASONS:
+        return {
+            "error": (
+                f"Invalid reason {reason!r}. Must be one of: "
+                f"{', '.join(sorted(SUPPRESSION_REASONS))}"
+            ),
+        }
 
     if lead_id:
         lead = await db.get(lead_id)
@@ -120,6 +179,7 @@ async def add_operator_suppression(
             source_lead_id=lead.id,
             display_name=lead.display_name,
             company_name=lead.company.name,
+            evidence=evidence,
         )
         return {
             "added": added,
@@ -135,6 +195,7 @@ async def add_operator_suppression(
             key,
             reason,
             company_name=domain,
+            evidence=evidence,
         )
         return {
             "added": added,
@@ -153,6 +214,7 @@ async def add_operator_suppression(
         reason,
         display_name=name,
         company_name=company,
+        evidence=evidence,
     )
     return {
         "added": added,

@@ -195,11 +195,31 @@ class EmailSender:
         logger.info(f"Batch send complete: {summary}")
         return summary
 
-    async def handle_bounce(self, lead: Lead, email: str) -> None:
-        """Mark a lead as bounced when we receive a bounce notification."""
+    async def handle_bounce(
+        self,
+        lead: Lead,
+        email: str,
+        *,
+        bounce_code: str | None = None,
+    ) -> None:
+        """Mark a lead as bounced when we receive a bounce notification.
+
+        Always records suppression reason ``bounce_hard``. The engine does not
+        inspect SMTP/DSN payloads to distinguish hard vs soft bounces — pass
+        *bounce_code* when the caller has parsed one (stored as suppression
+        evidence).
+        """
+        from leadgen.crm.suppression import sync_suppression_from_lead
+
         lead.status = LeadStatus.BOUNCED
-        lead.notes = (lead.notes + f"\nBounced: {email} on {now_utc().date()}").strip()
+        note = f"Bounced: {email} on {now_utc().date()}"
+        if bounce_code:
+            note += f" ({bounce_code})"
+        lead.notes = (lead.notes + f"\n{note}").strip()
         lead.touch()
+        await sync_suppression_from_lead(
+            self.db, lead, evidence=(bounce_code or "").strip()
+        )
         await self.db.upsert(lead)
         logger.info(f"Marked {lead.display_name} as BOUNCED")
 

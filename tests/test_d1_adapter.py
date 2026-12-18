@@ -654,7 +654,7 @@ async def test_backfill_suppressions_seeds_terminal_leads_in_one_batch(d1) -> No
     assert len(backend.batch_requests) == 1
     suppressed, reason = await db.is_suppression_key(db.identity_key_from_lead(closed))
     assert suppressed is True
-    assert reason == "closed_lost"
+    assert reason == "declined"
 
 
 # ── Outreach supersede (the send-guardrail-relevant path) ─────────────────────
