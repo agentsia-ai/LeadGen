@@ -17,6 +17,7 @@ from datetime import datetime
 
 from leadgen._time import now_utc
 from leadgen.crm.migrations import apply_add_column_migrations
+from leadgen.crm.touch_log import TOUCH_OUTCOME_SCHEMA
 from leadgen.crm._shared import (
     LeadIdentityMixin,
     lead_from_row,
@@ -101,6 +102,8 @@ class LeadDatabase(LeadIdentityMixin):
                     notes TEXT DEFAULT ''
                 )
             """)
+            for statement in TOUCH_OUTCOME_SCHEMA:
+                await db.execute(statement)
             await db.commit()
             await self._apply_migrations(db)
         await self._backfill_suppressions()
@@ -603,6 +606,90 @@ class LeadDatabase(LeadIdentityMixin):
                 continue
             complete.append(lead)
         return complete
+
+    async def count_touches_for_lead(self, lead_id: str) -> int:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM touches WHERE lead_id = ?",
+                (lead_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return int(row[0] if row else 0)
+
+    async def count_touches_sent_on_day(self, day_start: datetime) -> int:
+        iso = day_start.isoformat()
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM touches WHERE sent_at >= ?",
+                (iso,),
+            ) as cur:
+                row = await cur.fetchone()
+                return int(row[0] if row else 0)
+
+    async def get_latest_touch(self, lead_id: str) -> dict | None:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT * FROM touches
+                WHERE lead_id = ?
+                ORDER BY sent_at DESC
+                LIMIT 1
+                """,
+                (lead_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
+
+    async def insert_touch(self, row: dict) -> None:
+        cols = list(row.keys())
+        placeholders = ",".join("?" * len(cols))
+        col_names = ",".join(cols)
+        values = [row[c] for c in cols]
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                f"INSERT INTO touches ({col_names}) VALUES ({placeholders})",
+                values,
+            )
+            await db.commit()
+
+    async def insert_outcome(
+        self,
+        *,
+        outcome_id: str,
+        lead_id: str,
+        touch_id: str | None,
+        kind: str,
+        occurred_at: datetime,
+        recorded_at: datetime,
+        ooo_until: datetime | None,
+        evidence: str,
+        classified_by: str,
+        notes: str,
+    ) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO outcomes (
+                    outcome_id, lead_id, touch_id, kind,
+                    occurred_at, recorded_at, ooo_until,
+                    evidence, classified_by, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    outcome_id,
+                    lead_id,
+                    touch_id,
+                    kind,
+                    occurred_at.isoformat(),
+                    recorded_at.isoformat(),
+                    ooo_until.isoformat() if ooo_until else None,
+                    evidence,
+                    classified_by,
+                    notes,
+                ),
+            )
+            await db.commit()
 
     def _row_to_lead(self, row) -> Lead:
         """Convert a positional ``SELECT *`` row tuple back to a Lead model."""

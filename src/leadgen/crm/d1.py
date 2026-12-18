@@ -81,6 +81,7 @@ import httpx
 
 from leadgen._time import now_utc
 from leadgen.crm.migrations import apply_add_column_migrations
+from leadgen.crm.touch_log import TOUCH_OUTCOME_SCHEMA
 from leadgen.crm._shared import (
     LeadIdentityMixin,
     lead_from_mapping,
@@ -263,6 +264,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         notes TEXT DEFAULT ''
     )
     """,
+    *TOUCH_OUTCOME_SCHEMA,
 )
 
 
@@ -787,3 +789,75 @@ class D1Database(LeadIdentityMixin):
             ("DELETE FROM leads WHERE status = ?", [status.value]),
         ])
         return int(results[0].scalar(0) or 0)
+
+    async def count_touches_for_lead(self, lead_id: str) -> int:
+        result = await self.client.query(
+            "SELECT COUNT(*) AS n FROM touches WHERE lead_id = ?",
+            [lead_id],
+        )
+        return int(result.scalar(0) or 0)
+
+    async def count_touches_sent_on_day(self, day_start: datetime) -> int:
+        result = await self.client.query(
+            "SELECT COUNT(*) AS n FROM touches WHERE sent_at >= ?",
+            [day_start.isoformat()],
+        )
+        return int(result.scalar(0) or 0)
+
+    async def get_latest_touch(self, lead_id: str) -> dict | None:
+        result = await self.client.query(
+            """
+            SELECT * FROM touches
+            WHERE lead_id = ?
+            ORDER BY sent_at DESC
+            LIMIT 1
+            """,
+            [lead_id],
+        )
+        return result.rows[0] if result.rows else None
+
+    async def insert_touch(self, row: dict) -> None:
+        cols = list(row.keys())
+        placeholders = ",".join("?" * len(cols))
+        col_names = ",".join(cols)
+        values = [row[c] for c in cols]
+        await self.client.query(
+            f"INSERT INTO touches ({col_names}) VALUES ({placeholders})",
+            values,
+        )
+
+    async def insert_outcome(
+        self,
+        *,
+        outcome_id: str,
+        lead_id: str,
+        touch_id: str | None,
+        kind: str,
+        occurred_at: datetime,
+        recorded_at: datetime,
+        ooo_until: datetime | None,
+        evidence: str,
+        classified_by: str,
+        notes: str,
+    ) -> None:
+        await self.client.query(
+            """
+            INSERT INTO outcomes (
+                outcome_id, lead_id, touch_id, kind,
+                occurred_at, recorded_at, ooo_until,
+                evidence, classified_by, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                outcome_id,
+                lead_id,
+                touch_id,
+                kind,
+                occurred_at.isoformat(),
+                recorded_at.isoformat(),
+                ooo_until.isoformat() if ooo_until else None,
+                evidence,
+                classified_by,
+                notes,
+            ],
+        )
