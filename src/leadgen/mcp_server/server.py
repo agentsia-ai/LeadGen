@@ -29,7 +29,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent
 
-from leadgen._time import now_utc
+from leadgen._time import now_utc, parse_iso
 from leadgen.ai.drafter import OutreachDrafter
 from leadgen.ai.scorer import LeadScorer
 from leadgen.config.loader import display_agent_name, load_api_keys, load_config
@@ -253,6 +253,49 @@ async def list_tools() -> list[Tool]:
             },
         ),
         Tool(
+            name="mark_no_response",
+            description=(
+                "Mark leads as no_response after a completed outreach round with no reply. "
+                "Each lead must be contacted/following_up, have all touches_per_round sends "
+                "in the active round, and no reply in that round (quiet period not required). "
+                "Sets next_eligible_at for later re-engagement via start_next_round."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "lead_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Lead IDs to mark (required)",
+                    },
+                    "next_eligible_at": {
+                        "type": "string",
+                        "description": "ISO-8601 datetime when the lead may enter a new round",
+                    },
+                },
+                "required": ["lead_ids", "next_eligible_at"],
+            },
+        ),
+        Tool(
+            name="start_next_round",
+            description=(
+                "Begin a new outreach round for a lead previously marked no_response. "
+                "Requires next_eligible_at <= now and the lead must not be suppressed. "
+                "Increments active_round, clears next_eligible_at, and sets status to scored "
+                "so draft_outreach can run."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "lead_id": {
+                        "type": "string",
+                        "description": "Lead ID to re-engage (required)",
+                    },
+                },
+                "required": ["lead_id"],
+            },
+        ),
+        Tool(
             name="approve_outreach",
             description="Approve drafted outreach messages and queue them for sending.",
             inputSchema={
@@ -434,7 +477,10 @@ async def list_tools() -> list[Tool]:
                     },
                     "reason": {
                         "type": "string",
-                        "description": "Reason recorded (e.g. icp_mismatch, replied_no, exhausted, manual)",
+                        "description": (
+                            "Canonical reason: declined, opted_out, bounce_hard, "
+                            "complaint, converted, icp_mismatch, manual (default manual)"
+                        ),
                     },
                 },
             },
@@ -1204,6 +1250,100 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             domain=arguments.get("domain"),
         )
         return _json(result)
+
+    elif name == "mark_no_response":
+        from leadgen.crm.suppression import check_lead_suppressed
+
+        lead_ids = arguments.get("lead_ids") or []
+        if not lead_ids:
+            return _json({"error": "lead_ids is required"})
+        try:
+            eligible_at = parse_iso(arguments["next_eligible_at"])
+        except (KeyError, ValueError, TypeError):
+            return _json({"error": "next_eligible_at must be a valid ISO-8601 datetime"})
+
+        touch_limit = config.outreach.touches_per_round
+        as_of = now_utc()
+        marked: list[dict] = []
+        refused: list[dict] = []
+
+        for lead_id in lead_ids:
+            lead = await db.get(lead_id)
+            if not lead:
+                refused.append({"lead_id": lead_id, "reasons": ["lead not found"]})
+                continue
+            blocked, _ = await check_lead_suppressed(db, lead)
+            if blocked:
+                refused.append({"lead_id": lead_id, "reasons": ["suppressed"]})
+                continue
+            reasons = lead.round_complete_blockers(
+                touches_per_round=touch_limit,
+                as_of=as_of,
+                check_quiet=False,
+            )
+            if reasons:
+                refused.append({"lead_id": lead_id, "reasons": reasons})
+                continue
+            lead.status = LeadStatus.NO_RESPONSE
+            lead.next_eligible_at = eligible_at
+            lead.touch()
+            await db.upsert(lead)
+            marked.append({
+                "lead_id": lead.id,
+                "status": lead.status.value,
+                "next_eligible_at": lead.next_eligible_at.isoformat(),
+                "active_round": lead.active_round,
+            })
+
+        return _json({"marked": marked, "refused": refused})
+
+    elif name == "start_next_round":
+        from leadgen.crm.suppression import check_lead_suppressed
+
+        lead_id = arguments.get("lead_id")
+        if not lead_id:
+            return _json({"error": "lead_id is required"})
+
+        lead = await db.get(lead_id)
+        if not lead:
+            return _json({"error": "Lead not found", "lead_id": lead_id})
+
+        if lead.status != LeadStatus.NO_RESPONSE:
+            return _json({
+                "error": f"Lead status is {lead.status.value} — must be no_response",
+                "lead_id": lead_id,
+            })
+
+        blocked, sup_reason = await check_lead_suppressed(db, lead)
+        if blocked:
+            return _json({
+                "error": "Lead is suppressed",
+                "lead_id": lead_id,
+                "suppression_reason": sup_reason,
+            })
+
+        as_of = now_utc()
+        if lead.next_eligible_at is None or lead.next_eligible_at > as_of:
+            return _json({
+                "error": "next_eligible_at is not yet reached",
+                "lead_id": lead_id,
+                "next_eligible_at": (
+                    lead.next_eligible_at.isoformat() if lead.next_eligible_at else None
+                ),
+            })
+
+        lead.active_round = lead.active_round + 1
+        lead.next_eligible_at = None
+        lead.status = LeadStatus.SCORED
+        lead.touch()
+        await db.upsert(lead)
+
+        return _json({
+            "lead_id": lead.id,
+            "status": lead.status.value,
+            "active_round": lead.active_round,
+            "current_round": lead.current_round,
+        })
 
     return [TextContent(type="text", text=json.dumps({"error": f"Unknown tool: {name}"}))]
 

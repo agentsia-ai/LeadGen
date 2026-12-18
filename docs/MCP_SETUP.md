@@ -138,6 +138,9 @@ You can now say things like:
 | `fetch_new_leads`     | Pull fresh leads from Hunter (domain), PDL, or Apollo                                     |
 | `score_leads`         | AI-score a batch of new leads (uses the injected scorer class)                            |
 | `draft_outreach`      | Generate personalized email drafts (uses the injected drafter class)                      |
+| `draft_followup`      | Draft the next follow-up in the active outreach round                                     |
+| `mark_no_response`    | Park leads after a completed round; set `next_eligible_at` for re-engagement              |
+| `start_next_round`    | Re-open a `no_response` lead for a new round (`active_round` increments, status → scored) |
 | `approve_outreach`    | Mark drafts approved for sending                                                          |
 | `update_lead_status`  | Move a lead through the pipeline                                                          |
 | `get_lead_detail`     | Full info on a specific lead                                                              |

@@ -87,6 +87,9 @@ outreach:
   follow_up_days: [3, 7, 14]
 
   # Total emails per outreach round (initial + follow-ups). 3 = initial + 2 follow-ups.
+  # When a round uses all touches with no reply, Rex calls list_round_complete (MCP/DB),
+  # then mark_no_response with a future next_eligible_at. After that date,
+  # start_next_round begins the next round (active_round increments).
   touches_per_round: 3
 
   # Deprecated — use touches_per_round. Kept for older configs; same meaning when only this is set.
