@@ -1,8 +1,7 @@
 """EmailSender tests — dry-run + pure logic, no real SMTP.
 
-We exercise the send pipeline with `dry_run=True` so `_send` returns
-True without touching aiosmtplib. That lets us assert state transitions
-(status, sent_at, _sent_today counter) without any network.
+We exercise the send pipeline with `dry_run=True` so no SMTP is used.
+Dry runs are side-effect free (no DB, touch row, or counter persistence).
 """
 
 from __future__ import annotations
@@ -72,9 +71,8 @@ async def test_send_approved_outreach_skips_lead_without_email(
     await initialized_db.upsert(sample_lead)
 
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
-    ok = await sender.send_approved_outreach(sample_lead)
-    assert ok is False
-    # Status must NOT have advanced
+    result = await sender.send_approved_outreach(sample_lead)
+    assert result.ok is False
     assert sample_lead.status == LeadStatus.NEW
 
 
@@ -85,8 +83,8 @@ async def test_send_approved_outreach_skips_when_no_pending(
     """No approved record → send returns False and status stays put."""
     await initialized_db.upsert(sample_lead)
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
-    ok = await sender.send_approved_outreach(sample_lead)
-    assert ok is False
+    result = await sender.send_approved_outreach(sample_lead)
+    assert result.ok is False
     assert sample_lead.status == LeadStatus.NEW
 
 
@@ -97,19 +95,20 @@ async def test_send_approved_outreach_skips_when_no_pending(
 async def test_send_initial_moves_status_to_contacted(
     test_config, test_keys, initialized_db: LeadDatabase, sample_lead: Lead
 ) -> None:
-    """Successful send of a sequence_step=0 record advances the lead to
-    CONTACTED and stamps sent_at on the record."""
+    """Dry run leaves lead and record unchanged but reports would_send."""
     record = _approve(OutreachRecord(subject="hi", body="b", sequence_step=0))
     sample_lead.outreach_history = [record]
     await initialized_db.upsert(sample_lead)
 
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
-    ok = await sender.send_approved_outreach(sample_lead)
+    result = await sender.send_approved_outreach(sample_lead)
 
-    assert ok is True
-    assert sample_lead.status == LeadStatus.CONTACTED
-    assert record.sent_at is not None
-    assert sender._sent_today == 1
+    assert result.outcome == "would_send"
+    assert sample_lead.status == LeadStatus.NEW
+    assert record.sent_at is None
+    stored = await initialized_db.get(sample_lead.id)
+    assert stored.status == LeadStatus.NEW
+    assert stored.outreach_history[0].sent_at is None
 
 
 @pytest.mark.asyncio
@@ -124,10 +123,10 @@ async def test_send_followup_moves_status_to_following_up(
     await initialized_db.upsert(sample_lead)
 
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
-    ok = await sender.send_approved_outreach(sample_lead)
+    result = await sender.send_approved_outreach(sample_lead)
 
-    assert ok is True
-    assert sample_lead.status == LeadStatus.FOLLOWING_UP
+    assert result.outcome == "would_send"
+    assert sample_lead.status == LeadStatus.NEW
 
 
 # ── Daily limit enforcement ───────────────────────────────────────────────────
@@ -175,12 +174,18 @@ async def test_send_batch_stops_at_daily_limit(
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
     summary = await sender.send_batch(leads)
 
-    assert summary["sent"] == 2
+    assert summary["would_send"] == 2
     assert summary["failed"] == 0
     # Remaining leads should be accounted for as skipped (the exact count
     # depends on when DailyLimitReached fires — contract is: sent + failed
     # + skipped == total input.)
-    assert summary["sent"] + summary["skipped"] + summary["failed"] == len(leads)
+    assert (
+        summary["would_send"]
+        + summary["blocked"]
+        + summary["skipped"]
+        + summary["failed"]
+        == len(leads)
+    )
 
 
 @pytest.mark.asyncio
@@ -193,6 +198,7 @@ async def test_send_smtp_uses_operator_email_for_from_and_reply_to(
     async def fake_send(msg, **kwargs):
         captured["From"] = msg["From"]
         captured["Reply-To"] = msg["Reply-To"]
+        captured["Message-ID"] = msg.get("Message-ID")
 
     monkeypatch.setattr("leadgen.outreach.email.aiosmtplib.send", fake_send)
 
@@ -213,8 +219,10 @@ async def test_send_smtp_uses_operator_email_for_from_and_reply_to(
         to_name="Jane Doe",
         subject="Hello",
         body="Hi Jane",
+        message_id="<test@example.com>",
     )
     assert ok is True
+    assert captured["Message-ID"] == "<test@example.com>"
     assert "pat@example.com" in captured["From"]
     assert "Pat Operator" in captured["From"]
     assert captured["Reply-To"] == "pat@example.com"

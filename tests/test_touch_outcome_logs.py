@@ -114,13 +114,12 @@ async def test_send_inserts_touch_not_dry_run(
     await initialized_db.upsert(lead)
 
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=False)
-    sender.use_smtp = False
-    sender.use_sendgrid = False
+    sender.use_smtp = True
 
     with patch.object(sender, "_send", new_callable=AsyncMock, return_value=True):
-        ok = await sender.send_approved_record(lead, record)
+        result = await sender.send_approved_record(lead, record)
 
-    assert ok is True
+    assert result.ok is True
     touch = await initialized_db.get_latest_touch(lead.id)
     assert touch is not None
     assert touch["touch_id"] == record.id
@@ -130,7 +129,8 @@ async def test_send_inserts_touch_not_dry_run(
     assert touch["body_sha256"] == body_sha256(record.body)
     assert touch["touch_overall"] == 1
     assert touch["send_index_today"] == 1
-    assert touch["message_id"] is None
+    assert touch["message_id"] is not None
+    assert touch["message_id"].startswith("<")
 
 
 @pytest.mark.asyncio
@@ -142,9 +142,11 @@ async def test_dry_run_send_skips_touch_row(
     await initialized_db.upsert(lead)
 
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
-    ok = await sender.send_approved_record(lead, record)
-    assert ok is True
+    result = await sender.send_approved_record(lead, record)
+    assert result.outcome == "would_send"
     assert await initialized_db.get_latest_touch(lead.id) is None
+    stored = await initialized_db.get(lead.id)
+    assert stored.outreach_history[0].sent_at is None
 
 
 @pytest.mark.asyncio
@@ -155,12 +157,15 @@ async def test_send_refuses_when_reply_in_round(
     record = _approve(
         OutreachRecord(subject="Hi", body="b", sequence_step=0, sent_at=now, replied_at=now)
     )
-    lead = _lead(status=LeadStatus.CONTACTED, outreach_history=[record])
     pending = _approve(OutreachRecord(subject="Fu", body="b2", sequence_step=1))
+    lead = _lead(
+        status=LeadStatus.CONTACTED,
+        outreach_history=[record, pending],
+    )
 
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
-    ok = await sender.send_approved_record(lead, pending)
-    assert ok is False
+    result = await sender.send_approved_record(lead, pending)
+    assert result.outcome == "blocked"
 
 
 @pytest.mark.asyncio
@@ -172,8 +177,8 @@ async def test_send_refuses_before_next_eligible_at(
     lead = _lead(next_eligible_at=future, outreach_history=[record])
 
     sender = EmailSender(test_config, test_keys, initialized_db, dry_run=True)
-    ok = await sender.send_approved_record(lead, record)
-    assert ok is False
+    result = await sender.send_approved_record(lead, record)
+    assert result.outcome == "blocked"
 
 
 @pytest.mark.asyncio
