@@ -327,7 +327,7 @@ async def test_draft_followup_refuses_without_sent_outreach(mcp_env, scored_lead
 
 @pytest.mark.asyncio
 async def test_draft_followup_refuses_at_max(mcp_env, scored_lead, test_config) -> None:
-    test_config.outreach.max_follow_ups = 2
+    test_config.outreach.touches_per_round = 2
     now = now_utc()
     scored_lead.outreach_history = [
         OutreachRecord(subject="#0", body="a", sent_at=now, sequence_step=0),
@@ -340,7 +340,7 @@ async def test_draft_followup_refuses_at_max(mcp_env, scored_lead, test_config) 
         "draft_followup", {"lead_id": scored_lead.id}
     )
     payload = json.loads(result[0].text)
-    assert "max follow-ups" in payload["error"]
+    assert "touches per round" in payload["error"]
 
 
 @pytest.mark.asyncio

@@ -238,7 +238,7 @@ async def list_tools() -> list[Tool]:
             description=(
                 "Draft the next follow-up email for a lead that already has sent outreach. "
                 "Uses the lead's sent-history step count (1=first follow-up, 2=second, "
-                "3=third/final). Requires lead_id. Refuses at max_follow_ups. Does not "
+                "3=third). Requires lead_id. Refuses at outreach.touches_per_round. Does not "
                 "reset contacted status or overwrite sent records."
             ),
             inputSchema={
@@ -853,10 +853,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "lead_id": lead_id,
             })
 
-        if lead.next_follow_up_step >= config.outreach.max_follow_ups:
+        touch_limit = config.outreach.touches_per_round
+        if lead.next_follow_up_step >= touch_limit:
             return _json({
                 "error": (
-                    f"Lead has reached max follow-ups ({config.outreach.max_follow_ups})"
+                    f"Lead has reached touches per round ({touch_limit})"
                 ),
                 "lead_id": lead_id,
                 "next_follow_up_step": lead.next_follow_up_step,

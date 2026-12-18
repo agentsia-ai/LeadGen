@@ -8,7 +8,14 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from leadgen.config.loader import APIKeys, IndustryRefinementsConfig, ScoringConfig, load_api_keys, load_config
+from leadgen.config.loader import (
+    APIKeys,
+    IndustryRefinementsConfig,
+    OutreachConfig,
+    ScoringConfig,
+    load_api_keys,
+    load_config,
+)
 
 
 def _minimal_config_dict() -> dict:
@@ -123,6 +130,30 @@ def test_scoring_weight_out_of_range_rejected() -> None:
         ScoringConfig(industry_match=1.5)
     with pytest.raises((ValidationError, AssertionError, ValueError)):
         ScoringConfig(contact_quality=-0.1)
+
+
+def test_max_follow_ups_maps_to_touches_per_round(caplog) -> None:
+    """Legacy outreach.max_follow_ups must set the active touch limit and warn."""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        cfg = OutreachConfig(max_follow_ups=5)
+    assert cfg.touches_per_round == 5
+    assert any("max_follow_ups is deprecated" in r.message for r in caplog.records)
+
+
+def test_touches_per_round_yaml_legacy_max_follow_ups(tmp_path: Path, caplog) -> None:
+    import logging
+
+    cfg_dict = _minimal_config_dict()
+    cfg_dict["outreach"] = {"max_follow_ups": 4}
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg_dict), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        cfg = load_config(cfg_path)
+    assert cfg.outreach.touches_per_round == 4
+    assert any("max_follow_ups is deprecated" in r.message for r in caplog.records)
 
 
 def test_default_scoring_weights_sum_to_one() -> None:

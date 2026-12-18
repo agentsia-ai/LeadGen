@@ -67,9 +67,8 @@ async def test_draft_initial_handles_fenced_json(
 async def test_draft_followup_raises_when_max_reached(
     test_config, test_keys, sample_lead
 ) -> None:
-    """Once a lead has sent == max_follow_ups outreach records, calling
-    draft_followup must raise rather than silently over-contact someone."""
-    # test_config sets max_follow_ups=2
+    """Once sent touches reach touches_per_round, draft_followup must raise."""
+    # test_config sets max_follow_ups=2 → merged to touches_per_round=2
     now = now_utc()
     sample_lead.outreach_history = [
         OutreachRecord(subject="#0", body="a", sent_at=now, sequence_step=0),
@@ -108,6 +107,29 @@ async def test_draft_followup_uses_followup_system_prompt(
     # And the user-message prompt references the previous email
     user_prompt = call_kwargs["messages"][0]["content"]
     assert "Initial" in user_prompt  # previous subject leaked into context
+
+
+def test_user_prompts_never_contain_final_or_last(
+    test_config, test_keys, sample_lead
+) -> None:
+    """Follow-up labels and user prompts must not imply a terminal touch."""
+    d = OutreachDrafter(test_config, test_keys)
+    initial = d._build_initial_prompt(sample_lead)
+    assert "final" not in initial.lower()
+    assert "last" not in initial.lower()
+
+    sample_lead.outreach_history = [
+        OutreachRecord(
+            subject="Hello",
+            body="Short prior note.",
+            sent_at=now_utc(),
+            sequence_step=0,
+        ),
+    ]
+    for step in (1, 2, 3, 4):
+        prompt = d._build_followup_prompt(sample_lead, step)
+        assert "final" not in prompt.lower(), f"step={step}"
+        assert "last" not in prompt.lower(), f"step={step}"
 
 
 def test_format_body_applies_operator_fields_into_signature(
