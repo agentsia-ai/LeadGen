@@ -110,7 +110,32 @@ async def list_tools() -> list[Tool]:
                         "type": "integer",
                         "description": "Max number of leads to return (default 10)",
                     },
+                    "segment": {
+                        "type": "string",
+                        "description": "Filter by lead.segment (exact match)",
+                    },
+                    "sub_segment": {
+                        "type": "string",
+                        "description": "Filter by lead.sub_segment (exact match)",
+                    },
                 },
+            },
+        ),
+        Tool(
+            name="org_status",
+            description=(
+                "Show per-organization outreach throttle status: open outreach rounds "
+                "and any complaint/opt-out pause when outreach.org_limits is enabled."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "org": {
+                        "type": "string",
+                        "description": "Organization key (company name or email domain per config)",
+                    },
+                },
+                "required": ["org"],
             },
         ),
         Tool(
@@ -617,6 +642,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         leads = await db.list(
             status=status,
             min_score=arguments.get("min_score"),
+            segment=arguments.get("segment"),
+            sub_segment=arguments.get("sub_segment"),
             limit=arguments.get("limit", 10),
         )
         result = [
@@ -628,11 +655,21 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "email": l.contact.email,
                 "score": round(l.score.total, 2) if l.score else None,
                 "status": l.status.value,
+                "segment": l.segment,
+                "sub_segment": l.sub_segment,
                 "score_reasoning": l.score.reasoning if l.score else None,
             }
             for l in leads
         ]
         return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
+    elif name == "org_status":
+        from leadgen.outreach.org_limits import build_org_status
+
+        org = (arguments.get("org") or "").strip()
+        if not org:
+            return _json({"error": "org is required"})
+        return _json(await build_org_status(db, config, org))
 
     elif name == "fetch_new_leads":
         from leadgen.sources.apollo import ApolloConnector
@@ -1008,11 +1045,25 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         }])
 
     elif name == "approve_outreach":
+        from leadgen.outreach.org_limits import (
+            check_org_outreach_allowed,
+            opening_new_round_on_send,
+        )
+
         lead = await db.get(arguments["lead_id"])
         if not lead:
             return [TextContent(type="text", text=json.dumps({"error": "Lead not found"}))]
 
         pending = [r for r in lead.outreach_history if r.approved_at is None]
+        if pending:
+            record = pending[0]
+            opening = opening_new_round_on_send(lead, record)
+            allowed, reason = await check_org_outreach_allowed(
+                db, config, lead, opening_new_round=opening
+            )
+            if not allowed:
+                return _json({"error": reason, "lead_id": lead.id})
+
         for record in pending:
             record.approved_at = now_utc()
 
@@ -1124,7 +1175,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             })
 
         try:
-            ok = await sender.send_approved_record(lead, record)
+            send_result = await sender.send_approved_record(lead, record)
         except DailyLimitReached:
             return _json({
                 "error": "Daily send limit reached — refusing send",
@@ -1134,9 +1185,27 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "lead_id": lead_id,
             })
 
-        if not ok:
+        if send_result.outcome == "blocked":
             return _json({
-                "error": "Send failed",
+                "error": send_result.reason or "send blocked",
+                "lead_id": lead_id,
+                "outreach_id": record.id,
+            })
+
+        if send_result.outcome == "would_send":
+            return _json({
+                "dry_run": True,
+                "would_send": True,
+                "lead_id": lead_id,
+                "outreach_id": record.id,
+                "recipient": lead.contact.email,
+                "subject": record.subject,
+                "remaining_today": sender.remaining_sends_today(),
+            })
+
+        if not send_result.ok:
+            return _json({
+                "error": send_result.reason or "Send failed",
                 "lead_id": lead_id,
                 "outreach_id": record.id,
             })

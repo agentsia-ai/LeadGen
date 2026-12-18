@@ -842,10 +842,17 @@ def send(ctx, dry_run, limit):
         with console.status(f"{'[DRY RUN] ' if dry_run else ''}Sending to {len(leads)} leads..."):
             summary = await sender.send_batch(leads)
 
-        console.print(
-            f"[green]OK[/green] {'Dry run: would have sent' if dry_run else 'Sent'} "
-            f"{summary['sent']} | skipped {summary['skipped']} | failed {summary['failed']}"
-        )
+        if dry_run:
+            console.print(
+                f"[green]OK[/green] Dry run: would send {summary.get('would_send', 0)} | "
+                f"blocked {summary.get('blocked', 0)} | skipped {summary['skipped']} | "
+                f"failed {summary['failed']}"
+            )
+        else:
+            console.print(
+                f"[green]OK[/green] Sent {summary['sent']} | skipped {summary['skipped']} | "
+                f"failed {summary['failed']}"
+            )
 
     asyncio.run(_run())
 
