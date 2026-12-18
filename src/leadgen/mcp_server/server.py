@@ -45,6 +45,18 @@ def _json(obj) -> list[TextContent]:
     return [TextContent(type="text", text=json.dumps(obj, indent=2))]
 
 
+def _outreach_blocked_response(lead) -> list[TextContent] | None:
+    """If draft/send must not run, return a JSON tool response; else None."""
+    blockers = lead.outreach_automation_blockers()
+    if not blockers:
+        return None
+    return _json({
+        "error": "Outreach paused for this lead",
+        "lead_id": lead.id,
+        "reasons": blockers,
+    })
+
+
 # ── Server init ───────────────────────────────────────────────────────────────
 
 app = Server("leadgen")
@@ -447,6 +459,57 @@ async def list_tools() -> list[Tool]:
                     "lead_id": {"type": "string"},
                 },
                 "required": ["lead_id"],
+            },
+        ),
+        Tool(
+            name="record_outcome",
+            description=(
+                "Record a pipeline outcome (reply, bounce, OOO, conversion, etc.) in the "
+                "immutable outcomes log and apply status/suppression side effects."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "lead_id": {
+                        "type": "string",
+                        "description": "Lead this outcome applies to",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": (
+                            "Outcome kind: reply_positive, reply_question, reply_referral, "
+                            "reply_not_now, reply_declined, ooo, bounce_hard, bounce_soft, "
+                            "complaint, unsubscribe, signup_account, signup_alerts, paid"
+                        ),
+                    },
+                    "occurred_at": {
+                        "type": "string",
+                        "description": "When the outcome happened (ISO-8601)",
+                    },
+                    "touch_id": {
+                        "type": "string",
+                        "description": (
+                            "Outreach/touch id; defaults to the latest sent touch for this lead"
+                        ),
+                    },
+                    "ooo_until": {
+                        "type": "string",
+                        "description": "Required for kind=ooo — pause drafts/sends until this time",
+                    },
+                    "evidence": {
+                        "type": "string",
+                        "description": "Optional raw evidence (e.g. bounce SMTP code)",
+                    },
+                    "classified_by": {
+                        "type": "string",
+                        "description": "Who classified this outcome (free text, default operator)",
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Optional operator notes stored on the outcome row",
+                    },
+                },
+                "required": ["lead_id", "kind", "occurred_at"],
             },
         ),
         Tool(
@@ -857,6 +920,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         for lead in leads:
             if lead.status in INERT_STATUSES:
                 continue
+            blocked = _outreach_blocked_response(lead)
+            if blocked:
+                if "lead_id" in arguments:
+                    return blocked
+                continue
             record = await drafter.draft_initial(lead)
             lead.supersede_unapproved_drafts_at_step(record.sequence_step)
             lead.outreach_history.append(record)
@@ -889,6 +957,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "error": f"Lead is {lead.status.value} — inert, not eligible for follow-up drafts",
                 "lead_id": lead_id,
             })
+
+        blocked = _outreach_blocked_response(lead)
+        if blocked:
+            return blocked
 
         if lead.next_follow_up_step < 1:
             return _json({
@@ -967,6 +1039,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "error": f"Lead is {lead.status.value} — inert, not eligible for send",
                 "lead_id": lead_id,
             })
+
+        blocked = _outreach_blocked_response(lead)
+        if blocked:
+            return blocked
 
         outreach_id = arguments.get("outreach_id")
         if outreach_id:
@@ -1224,6 +1300,45 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             ],
             "notes": lead.notes,
         })
+
+    elif name == "record_outcome":
+        from leadgen.crm.outcomes import record_lead_outcome
+        from leadgen.outreach.email import EmailSender
+
+        lead_id = arguments.get("lead_id")
+        if not lead_id:
+            return _json({"error": "lead_id is required"})
+        lead = await db.get(lead_id)
+        if not lead:
+            return _json({"error": "Lead not found", "lead_id": lead_id})
+
+        try:
+            occurred_at = parse_iso(arguments["occurred_at"])
+        except (KeyError, ValueError, TypeError):
+            return _json({"error": "occurred_at must be a valid ISO-8601 datetime"})
+
+        ooo_until = None
+        if arguments.get("ooo_until"):
+            try:
+                ooo_until = parse_iso(arguments["ooo_until"])
+            except (ValueError, TypeError):
+                return _json({"error": "ooo_until must be a valid ISO-8601 datetime"})
+
+        sender = EmailSender(config, keys, db, dry_run=True)
+        result = await record_lead_outcome(
+            db,
+            lead,
+            kind=arguments.get("kind", ""),
+            occurred_at=occurred_at,
+            touch_id=arguments.get("touch_id"),
+            ooo_until=ooo_until,
+            evidence=(arguments.get("evidence") or "").strip(),
+            classified_by=(arguments.get("classified_by") or "operator").strip()
+            or "operator",
+            notes=(arguments.get("notes") or "").strip(),
+            sender=sender,
+        )
+        return _json(result)
 
     elif name == "suppress_lead":
         from leadgen.crm.suppression import add_operator_suppression

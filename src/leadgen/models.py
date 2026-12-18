@@ -136,6 +136,17 @@ class OutreachRecord(BaseModel):
     round: int = 1
     touch_in_round: int = 1
     sequence_step: int = 0       # 0 = initial, 1+ = follow-ups (= touch_in_round - 1)
+    # Optional touch metadata — set by drafter or downstream subclasses (A3).
+    structure: Optional[str] = None
+    angle: Optional[str] = None
+    cta: Optional[str] = None
+    campaign: Optional[str] = None
+    batch_tag: Optional[str] = None
+    calendar_ref: Optional[str] = None
+    days_to_calendar_ref: Optional[int] = None
+    scheduled_for: Optional[datetime] = None
+    prompt_version: Optional[str] = None
+    model: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -157,7 +168,12 @@ class OutreachRecord(BaseModel):
     # validator coerces every datetime field to aware UTC on construction,
     # so legacy rows read through `OutreachRecord(**dict)` come out aware.
     @field_validator(
-        "drafted_at", "approved_at", "sent_at", "opened_at", "replied_at",
+        "drafted_at",
+        "approved_at",
+        "sent_at",
+        "opened_at",
+        "replied_at",
+        "scheduled_for",
         mode="after",
     )
     @classmethod
@@ -235,6 +251,25 @@ class Lead(BaseModel):
             if r.sent_at is not None and r.round == rnd
         ]
         return max(sent_ats) if sent_ats else None
+
+    def outreach_automation_blockers(
+        self,
+        *,
+        as_of: datetime | None = None,
+    ) -> list[str]:
+        """Reasons draft or send automation must not run (reply-in-round, OOO pause)."""
+        ref = as_of if as_of is not None else now_utc()
+        reasons: list[str] = []
+        if self.has_reply_in_round():
+            reasons.append(
+                f"reply recorded in round {self.active_round} — no further outreach"
+            )
+        if self.next_eligible_at is not None and self.next_eligible_at > ref:
+            reasons.append(
+                f"paused until {self.next_eligible_at.isoformat()} "
+                "(next_eligible_at not reached)"
+            )
+        return reasons
 
     def round_complete_blockers(
         self,

@@ -142,6 +142,8 @@ You can now say things like:
 | `mark_no_response`    | Park leads after a completed round; set `next_eligible_at` for re-engagement              |
 | `start_next_round`    | Re-open a `no_response` lead for a new round (`active_round` increments, status → scored) |
 | `approve_outreach`    | Mark drafts approved for sending                                                          |
+| `send_outreach`       | Send one approved outreach record (logs a touch row on real sends)                        |
+| `record_outcome`      | Log reply/bounce/OOO/conversion outcomes and apply pipeline side effects                  |
 | `update_lead_status`  | Move a lead through the pipeline                                                          |
 | `get_lead_detail`     | Full info on a specific lead                                                              |
 
