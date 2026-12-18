@@ -5,12 +5,12 @@ Central Lead model used across sources, enrichment, CRM, and outreach.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Optional
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from leadgen._time import now_utc
 from leadgen.text import normalize_company_display_name
@@ -30,10 +30,21 @@ class LeadStatus(str, Enum):
     UNSUBSCRIBED = "unsubscribed"
     BOUNCED = "bounced"
     DEFERRED = "deferred"       # parked for later revisit — inert, not suppressed
+    NO_RESPONSE = "no_response"  # round exhausted; eligible for re-engagement later
+    CONVERTED = "converted"     # signed up — terminal, suppressed, inert
 
 
 # Statuses excluded from score/draft/send automation.
-INERT_STATUSES = frozenset({LeadStatus.DEFERRED})
+INERT_STATUSES = frozenset({
+    LeadStatus.DEFERRED,
+    LeadStatus.NO_RESPONSE,
+    LeadStatus.CONVERTED,
+})
+
+_ROUND_COMPLETE_STATUSES = frozenset({
+    LeadStatus.CONTACTED,
+    LeadStatus.FOLLOWING_UP,
+})
 
 
 class LeadSource(str, Enum):
@@ -122,7 +133,21 @@ class OutreachRecord(BaseModel):
     sent_at: Optional[datetime] = None
     opened_at: Optional[datetime] = None
     replied_at: Optional[datetime] = None
-    sequence_step: int = 0       # 0 = initial, 1+ = follow-ups
+    round: int = 1
+    touch_in_round: int = 1
+    sequence_step: int = 0       # 0 = initial, 1+ = follow-ups (= touch_in_round - 1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_outreach_fields(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        if "round" not in data:
+            data = {**data, "round": 1}
+        if "touch_in_round" not in data:
+            step = int(data.get("sequence_step", 0))
+            data = {**data, "touch_in_round": step + 1}
+        return data
 
     # Belt-and-suspenders for the outreach_history JSON roundtrip: records
     # written pre-migration store naive ISO strings in the outreach_json
@@ -161,6 +186,8 @@ class Lead(BaseModel):
     raw_data: dict = {}          # original API response, preserved for debugging
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)
+    next_eligible_at: datetime | None = None
+    active_round: int = 1
 
     @property
     def display_name(self) -> str:
@@ -174,23 +201,105 @@ class Lead(BaseModel):
         return bool(self.contact.email and self.contact.email_verified)
 
     @property
+    def current_round(self) -> int:
+        if not self.outreach_history:
+            return 1
+        return max(r.round for r in self.outreach_history)
+
+    @property
     def next_follow_up_step(self) -> int:
-        return len([r for r in self.outreach_history if r.sent_at is not None])
+        """Count of sent touches in the active outreach round."""
+        return len([
+            r for r in self.outreach_history
+            if r.sent_at is not None and r.round == self.active_round
+        ])
+
+    def touches_sent_in_round(self, round_num: int | None = None) -> int:
+        rnd = self.active_round if round_num is None else round_num
+        return len([
+            r for r in self.outreach_history
+            if r.sent_at is not None and r.round == rnd
+        ])
+
+    def has_reply_in_round(self, round_num: int | None = None) -> bool:
+        rnd = self.active_round if round_num is None else round_num
+        return any(
+            r.replied_at is not None and r.round == rnd
+            for r in self.outreach_history
+        )
+
+    def last_sent_at_in_round(self, round_num: int | None = None) -> datetime | None:
+        rnd = self.active_round if round_num is None else round_num
+        sent_ats = [
+            r.sent_at for r in self.outreach_history
+            if r.sent_at is not None and r.round == rnd
+        ]
+        return max(sent_ats) if sent_ats else None
+
+    def round_complete_blockers(
+        self,
+        *,
+        touches_per_round: int,
+        as_of: datetime,
+        quiet_days: int = 0,
+        check_quiet: bool = True,
+    ) -> list[str]:
+        """Human-readable reasons the lead is not round-complete (empty if it is)."""
+        reasons: list[str] = []
+        if self.status not in _ROUND_COMPLETE_STATUSES:
+            reasons.append(f"status is {self.status.value} (need contacted or following_up)")
+        sent = self.touches_sent_in_round()
+        if sent < touches_per_round:
+            reasons.append(
+                f"only {sent}/{touches_per_round} touches sent in round {self.active_round}"
+            )
+        if self.has_reply_in_round():
+            reasons.append(f"reply recorded in round {self.active_round}")
+        if check_quiet:
+            last = self.last_sent_at_in_round()
+            if last is None:
+                reasons.append("no sent touches in active round")
+            else:
+                elapsed = as_of - last
+                if elapsed < timedelta(days=quiet_days):
+                    reasons.append(
+                        f"last touch {elapsed.days}d ago (need {quiet_days}d quiet)"
+                    )
+        return reasons
+
+    def is_round_complete(
+        self,
+        *,
+        touches_per_round: int,
+        as_of: datetime,
+        quiet_days: int = 0,
+        check_quiet: bool = True,
+    ) -> bool:
+        return not self.round_complete_blockers(
+            touches_per_round=touches_per_round,
+            as_of=as_of,
+            quiet_days=quiet_days,
+            check_quiet=check_quiet,
+        )
 
     def touch(self) -> None:
         self.updated_at = now_utc()
 
-    def supersede_unapproved_drafts_at_step(self, sequence_step: int) -> int:
+    def supersede_unapproved_drafts_at_step(
+        self, sequence_step: int, *, round_num: int | None = None,
+    ) -> int:
         """Remove unapproved, unsent drafts at a sequence step before re-drafting.
 
-        Approved and sent records are never touched. Returns how many drafts
-        were removed.
+        Approved and sent records are never touched. Scoped to *round_num*
+        (defaults to ``active_round``). Returns how many drafts were removed.
         """
+        rnd = self.active_round if round_num is None else round_num
         kept: list[OutreachRecord] = []
         removed = 0
         for record in self.outreach_history:
             if (
-                record.sequence_step == sequence_step
+                record.round == rnd
+                and record.sequence_step == sequence_step
                 and record.approved_at is None
                 and record.sent_at is None
             ):
